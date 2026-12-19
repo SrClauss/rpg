@@ -11,31 +11,64 @@ use tokio::sync::{broadcast, RwLock};
 
 use crate::api::helpers::{
     build_player_entity_from_sheet, build_player_participant,
-    ensure_tactical_scene_hydrated, expand_and_build_npc_participants,
-    hydrate_campaign_active_scene,
+    ensure_tactical_scene_hydrated, ensure_tactical_scene_hydrated_with_context,
+    expand_and_build_npc_participants_with_options, hydrate_campaign_active_scene,
+    resolve_racial_speed_ft, validate_host_or_solo_permission,
 };
 use crate::api::models::{
-    AddLocalPlayerRequest, AnalyzePremiseRequest, CreateCampaignRequest, JoinCampaignRequest,
-    SendChatMessageRequest, SyncPartyRequest,
+    AddLocalPlayerRequest, AnalyzePremiseRequest, ConcludeCampaignRequest, CreateCampaignRequest,
+    JoinCampaignRequest, LobbyChatRequest, SelectLobbyHeroesRequest, SendChatMessageRequest,
+    StartFirstSceneRequest, SyncPartyRequest,
 };
-use crate::api::state::{extract_bearer_token, ServerState};
+use crate::api::scene::generate_and_hydrate_act_scene;
+use crate::api::state::{extract_bearer_token, get_turn_lock, ServerState};
 use crate::llm::skeleton_agent::SkeletonAgent;
+use crate::narrative::chronicle::{ChronicleEntry, ChronicleEntryType};
 use crate::narrative::entity_store::{EntityDndStats, EntityType, WorldEntitySheet};
+use crate::narrative::living_scene::{
+    ActionsBudget, LivingScene, SceneObjective, TurnParticipant,
+};
+use crate::narrative::skeleton::{NarrativeSkeleton, SkeletonNode, StoryFocus};
 use crate::state::{
     generate_4letter_player_code, generate_4letter_room_code, CampaignManifest, CampaignState,
-    PlayerSlot,
+    LobbyHeroSelection, PlayerSlot, WorldBriefing,
 };
 
 pub fn campaign_router() -> Router<ServerState> {
     Router::new()
-        // Criação e Pré-análise
+        // Vitrine de Campanhas Prontas & Catálogo
+        .route("/api/campaigns/ready-made", get(list_ready_made_campaigns))
+        // Criação e Listagem RESTful + Legado
+        .route(
+            "/api/campaigns",
+            get(list_saved_campaigns).post(create_campaign),
+        )
         .route("/api/campaign/create", post(create_campaign))
         .route("/api/campaigns/create", post(create_campaign))
         .route("/api/campaign/analyze-premise", post(analyze_premise))
         .route("/api/campaigns/analyze-premise", post(analyze_premise))
-        // Entrada na sala
+        // Entrada na sala & Lobby
         .route("/api/campaign/join", post(join_campaign))
         .route("/api/campaigns/join", post(join_campaign))
+        .route(
+            "/api/campaigns/{id}/lobby/select-heroes",
+            post(select_lobby_heroes),
+        )
+        .route(
+            "/api/campaigns/{id}/evaluate-party",
+            post(evaluate_party),
+        )
+        .route(
+            "/api/campaigns/{id}/meta",
+            get(get_campaign_meta).post(update_campaign_meta),
+        )
+        .route("/api/homebrew/parse-batch", post(parse_homebrew_batch))
+        .route("/api/campaigns/{id}/lobby/chat", post(send_lobby_chat))
+        .route(
+            "/api/campaigns/{id}/start-first-scene",
+            post(start_first_scene),
+        )
+        .route("/api/campaigns/{id}/conclude", post(conclude_campaign))
         // Estado, Crônica e Entidades
         .route("/api/campaigns/{id}/state", get(get_campaign_state))
         .route("/api/campaigns/{id}/chronicle", get(get_campaign_chronicle))
@@ -57,6 +90,576 @@ pub fn campaign_router() -> Router<ServerState> {
         .route("/api/campaigns/{id}/audit", get(get_campaign_audit))
 }
 
+/// Cria a cena viva de demonstração inicial contendo os heróis Valeros e Lyra e saqueadores goblins
+pub fn create_demo_living_scene(campaign_id: &str) -> LivingScene {
+    let objectives = vec![
+        SceneObjective {
+            id: "obj_ambush_1".to_string(),
+            description: "Derrotar ou afugentar os saqueadores goblins.".to_string(),
+            completed: false,
+            completion_trigger: None,
+        },
+        SceneObjective {
+            id: "obj_ambush_2".to_string(),
+            description: "Proteger a carroça de suprimentos na trilha estreita.".to_string(),
+            completed: false,
+            completion_trigger: None,
+        },
+    ];
+
+    let participants = vec![
+        TurnParticipant {
+            id: "hero_valeros".to_string(),
+            name: "Valeros, o Guardião".to_string(),
+            is_player: true,
+            is_hostile: false,
+            initiative: 18,
+            initiative_roll: 16,
+            initiative_modifier: 2,
+            current_hp: 28,
+            max_hp: 28,
+            armor_class: 18,
+            is_dead: false,
+            actions_budget: ActionsBudget::default(),
+            position: Some((15.0, 20.0)),
+            token_role: Some("Paladin".to_string()),
+            token_image: Some("/assets/tokens/lotes/lote_01.webp#r2c2".to_string()),
+            sprite_coords: None,
+            active_conditions: Vec::new(),
+        },
+        TurnParticipant {
+            id: "hero_lyra".to_string(),
+            name: "Lyra Cantassol".to_string(),
+            is_player: true,
+            is_hostile: false,
+            initiative: 15,
+            initiative_roll: 12,
+            initiative_modifier: 3,
+            current_hp: 22,
+            max_hp: 22,
+            armor_class: 14,
+            is_dead: false,
+            actions_budget: ActionsBudget::default(),
+            position: Some((10.0, 25.0)),
+            token_role: Some("Bard".to_string()),
+            token_image: Some("/assets/tokens/lotes/lote_01.webp#r0c3".to_string()),
+            sprite_coords: None,
+            active_conditions: Vec::new(),
+        },
+        TurnParticipant {
+            id: "enemy_goblin_1".to_string(),
+            name: "Arqueiro Goblin".to_string(),
+            is_player: false,
+            is_hostile: true,
+            initiative: 12,
+            initiative_roll: 10,
+            initiative_modifier: 2,
+            current_hp: 7,
+            max_hp: 7,
+            armor_class: 15,
+            is_dead: false,
+            actions_budget: ActionsBudget::default(),
+            position: Some((45.0, 15.0)),
+            token_role: Some("Inimigo".to_string()),
+            token_image: None,
+            sprite_coords: Some(crate::narrative::living_scene::SpriteCoords { row: 0, col: 0 }),
+            active_conditions: Vec::new(),
+        },
+        TurnParticipant {
+            id: "enemy_goblin_2".to_string(),
+            name: "Goblin Espreitador".to_string(),
+            is_player: false,
+            is_hostile: true,
+            initiative: 11,
+            initiative_roll: 9,
+            initiative_modifier: 2,
+            current_hp: 9,
+            max_hp: 9,
+            armor_class: 13,
+            is_dead: false,
+            actions_budget: ActionsBudget::default(),
+            position: Some((50.0, 25.0)),
+            token_role: Some("Inimigo".to_string()),
+            token_image: None,
+            sprite_coords: Some(crate::narrative::living_scene::SpriteCoords { row: 0, col: 1 }),
+            active_conditions: Vec::new(),
+        },
+        TurnParticipant {
+            id: "enemy_goblin_boss".to_string(),
+            name: "Krag, Chefe Goblin".to_string(),
+            is_player: false,
+            is_hostile: true,
+            initiative: 10,
+            initiative_roll: 9,
+            initiative_modifier: 1,
+            current_hp: 21,
+            max_hp: 21,
+            armor_class: 15,
+            is_dead: false,
+            actions_budget: ActionsBudget::default(),
+            position: Some((55.0, 20.0)),
+            token_role: Some("Chefe".to_string()),
+            token_image: None,
+            sprite_coords: Some(crate::narrative::living_scene::SpriteCoords { row: 0, col: 2 }),
+            active_conditions: Vec::new(),
+        },
+    ];
+
+    let mut scene = LivingScene::new(
+        campaign_id,
+        "Emboscada na Floresta Sussurrante",
+        "Trilha das Sombras - Bosque dos Pinheiros",
+        1,
+        objectives,
+        participants,
+    );
+    scene.scene_id = "scene_forest_ambush".to_string();
+    scene.grid_cols = Some(24);
+    scene.grid_rows = Some(16);
+    scene.cell_size = Some(36);
+    scene.opening_narration = Some(
+        "Flechas negras sibilam através dos galhos densos! Criaturas hostis espreitam entre os arbustos espinhosos bloqueando a passagem.".to_string(),
+    );
+    scene
+}
+
+/// Constrói o estado completo da campanha de demonstração (`default_campaign` ou `campaign_alpha`)
+pub fn create_demo_campaign_state(campaign_id: &str, room_code: &str) -> CampaignState {
+    let mut camp = CampaignState::with_id_and_room(campaign_id, room_code);
+    camp.manifest = Some(CampaignManifest {
+        campaign_id: campaign_id.to_string(),
+        room_code: room_code.to_string(),
+        host_player_id: "hero_valeros".to_string(),
+        player_ids: vec!["hero_valeros".to_string(), "hero_lyra".to_string()],
+        player_slots: vec![
+            PlayerSlot {
+                player_number: 1,
+                player_id: "hero_valeros".to_string(),
+                player_name: "Valeros, o Guardião".to_string(),
+                class_name: "Paladin".to_string(),
+                player_code: "VALE".to_string(),
+                is_host: true,
+            },
+            PlayerSlot {
+                player_number: 2,
+                player_id: "hero_lyra".to_string(),
+                player_name: "Lyra Cantassol".to_string(),
+                class_name: "Bard".to_string(),
+                player_code: "LYRA".to_string(),
+                is_host: false,
+            },
+        ],
+        premise: "Emboscada na Floresta Sussurrante".to_string(),
+        literary_style: "Fantasia Heroica".to_string(),
+        hidden_skeleton: crate::narrative::skeleton::NarrativeSkeleton::new(
+            "Emboscada na Floresta",
+            "Fantasia Heroica",
+        ),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        status: "active".to_string(),
+        custom_monsters: vec![],
+        world_prologue: Some(
+            "Flechas negras sibilam através dos galhos densos! Criaturas hostis espreitam entre os arbustos espinhosos bloqueando a passagem.".to_string(),
+        ),
+        title: Some("Emboscada na Floresta Sussurrante".to_string()),
+        origin: Some("ready_made".to_string()),
+        style: Some("balanced".to_string()),
+        mode: Some("group".to_string()),
+        world_briefing: Some(WorldBriefing {
+            public_premise: "Emboscada na Floresta Sussurrante".to_string(),
+            world_setting: "Trilha das Sombras no Bosque dos Pinheiros, região fronteiriça tomada por saqueadores.".to_string(),
+            active_conflicts: vec![
+                "Saqueadores goblins bloqueiam as rotas de suprimentos".to_string(),
+                "Caravanas mercantes desaparecem ao cair da noite".to_string(),
+            ],
+        }),
+        lobby_heroes: vec![],
+        epilogue: None,
+        owner_user_id: None,
+        member_user_ids: vec![],
+        starting_level: 1,
+    });
+    camp.active_scene = Some(create_demo_living_scene(campaign_id));
+    camp
+}
+
+fn normalize_origin(raw: Option<&str>, has_manual_skeleton: bool, has_ready_made_id: bool) -> Result<String, String> {
+    let inferred = if has_ready_made_id {
+        "ready_made"
+    } else if has_manual_skeleton {
+        "skeleton"
+    } else {
+        "premise"
+    };
+    let val = raw.unwrap_or(inferred).trim().to_lowercase();
+    match val.as_str() {
+        "ready_made" | "ready-made" | "readymade" => Ok("ready_made".to_string()),
+        "premise" => Ok("premise".to_string()),
+        "skeleton" => Ok("skeleton".to_string()),
+        other => Err(format!("Origem inválida '{}'. Use 'ready_made', 'premise' ou 'skeleton'.", other)),
+    }
+}
+
+fn normalize_style(raw: Option<&str>, story_focus: &str, dramatic_slider: Option<u32>) -> Result<String, String> {
+    if let Some(s) = raw {
+        match s.trim().to_lowercase().as_str() {
+            "roleplay" | "rp" => return Ok("roleplay".to_string()),
+            "balanced" | "equilibrada" | "equilibrado" => return Ok("balanced".to_string()),
+            "combat" | "combate" => return Ok("combat".to_string()),
+            other => return Err(format!("Estilo inválido '{}'. Use 'roleplay', 'balanced' ou 'combat'.", other)),
+        }
+    }
+    if let Some(slider_val) = dramatic_slider {
+        return Ok(if slider_val <= 6 {
+            "roleplay".to_string()
+        } else if slider_val >= 14 {
+            "combat".to_string()
+        } else {
+            "balanced".to_string()
+        });
+    }
+    match story_focus.trim().to_lowercase().as_str() {
+        "roleplay" => Ok("roleplay".to_string()),
+        "combat" => Ok("combat".to_string()),
+        "d20" => {
+            use rand::Rng;
+            let secret_roll: u32 = rand::thread_rng().gen_range(1..=20);
+            if secret_roll <= 10 {
+                Ok("roleplay".to_string())
+            } else {
+                Ok("combat".to_string())
+            }
+        }
+        _ => Ok("balanced".to_string()),
+    }
+}
+
+fn normalize_mode(raw: Option<&str>, party_len: usize) -> Result<String, String> {
+    let default_mode = if party_len > 1 { "group" } else { "solo" };
+    let val = raw.unwrap_or(default_mode).trim().to_lowercase();
+    match val.as_str() {
+        "solo" => Ok("solo".to_string()),
+        "group" | "grupo" | "multiplayer" => Ok("group".to_string()),
+        other => Err(format!("Modo inválido '{}'. Use 'solo' ou 'group'.", other)),
+    }
+}
+
+fn build_world_briefing(
+    title: &str,
+    premise: &str,
+    literary_style: &str,
+    style: &str,
+    existing: Option<WorldBriefing>,
+) -> WorldBriefing {
+    if let Some(b) = existing {
+        return b;
+    }
+    let clean_premise = premise
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let public_premise = if clean_premise.is_empty() {
+        format!("Uma nova jornada épica em '{}'.", title)
+    } else {
+        clean_premise
+    };
+
+    let tone_desc = match style {
+        "roleplay" => "Diplomacia, segredos de corte e escolhas morais moldam o destino do reino.",
+        "combat" => "Fronteiras sitiadas e masmorras hostis exigem aço, tática e bravura.",
+        _ => "Alianças frágeis, mistérios antigos e combates decisivos dividem as facções locais.",
+    };
+
+    let world_setting = format!(
+        "Cenário de {} ({}). {}",
+        if literary_style.trim().is_empty() { "Fantasia" } else { literary_style },
+        title,
+        tone_desc
+    );
+
+    let active_conflicts = match style {
+        "roleplay" => vec![
+            "Disputa velada entre casas nobres e guildas de informação".to_string(),
+            "Rumores de traição ameaçam o tratado de paz local".to_string(),
+        ],
+        "combat" => vec![
+            "Forças hostis avançam sobre os postos avançados da fronteira".to_string(),
+            "Relíquias de guerra despertam nas ruínas subterrâneas".to_string(),
+        ],
+        _ => vec![
+            "Equilíbrio instável entre facções rivais e ameaças emergentes".to_string(),
+            "Estradas e santuários antigos guardam segredos disputados".to_string(),
+        ],
+    };
+
+    WorldBriefing {
+        public_premise,
+        world_setting,
+        active_conflicts,
+    }
+}
+
+fn build_deterministic_skeleton(title: &str, premise: &str, literary_style: &str, style: &str) -> NarrativeSkeleton {
+    let mut skel = NarrativeSkeleton::new(premise, literary_style);
+    skel.story_focus = match style {
+        "combat" => Some(StoryFocus::Combat),
+        "roleplay" => Some(StoryFocus::Roleplay),
+        _ => Some(StoryFocus::D20),
+    };
+    let battle_label = match style {
+        "roleplay" => "Roleplay Primário",
+        "combat" => "Masmorra & Combate",
+        _ => "Equilibrado",
+    };
+    skel.expected_acts = vec![
+        SkeletonNode {
+            id: "act_1".to_string(),
+            act_number: 1,
+            title: format!("Ato I: O Chamado de {}", title),
+            synopsis: format!("Os heróis são inseridos no conflito inicial: {}", premise),
+            expected_milestones: vec![
+                "Reunir pistas ou aliados iniciais".to_string(),
+                "Sobreviver ao primeiro obstáculo da jornada".to_string(),
+            ],
+            completed: false,
+            arc_name: Some("Despertar".to_string()),
+            arc_number: Some(1),
+            boss_name: None,
+            battle_intensity: Some(battle_label.to_string()),
+        },
+        SkeletonNode {
+            id: "act_2".to_string(),
+            act_number: 2,
+            title: "Ato II: A Trama nas Sombras".to_string(),
+            synopsis: "As forças ocultas revelam seu verdadeiro alcance e testam a coesão do grupo.".to_string(),
+            expected_milestones: vec![
+                "Confrontar o núcleo da conspiração ou fortaleza".to_string(),
+                "Superar uma reviravolta crítica".to_string(),
+            ],
+            completed: false,
+            arc_name: Some("Escalada".to_string()),
+            arc_number: Some(2),
+            boss_name: None,
+            battle_intensity: Some(battle_label.to_string()),
+        },
+        SkeletonNode {
+            id: "act_3".to_string(),
+            act_number: 3,
+            title: "Ato III: O Clímax Inevitável".to_string(),
+            synopsis: "O confronto final decide o destino do mundo e o legado dos heróis.".to_string(),
+            expected_milestones: vec![
+                "Derrotar ou neutralizar a ameaça central".to_string(),
+                "Selar o desfecho da campanha".to_string(),
+            ],
+            completed: false,
+            arc_name: Some("Clímax".to_string()),
+            arc_number: Some(3),
+            boss_name: None,
+            battle_intensity: Some(battle_label.to_string()),
+        },
+    ];
+    skel
+}
+
+fn parse_manual_skeleton(val: &Value, fallback_premise: &str, fallback_style: &str) -> Result<NarrativeSkeleton, String> {
+    if let Ok(full) = serde_json::from_value::<NarrativeSkeleton>(val.clone()) {
+        if !full.expected_acts.is_empty() {
+            return Ok(full);
+        }
+    }
+    let premise = val["premise"].as_str().unwrap_or(fallback_premise);
+    let literary_style = val["literary_style"].as_str().unwrap_or(fallback_style);
+    let acts_val = val
+        .get("expected_acts")
+        .or_else(|| val.get("acts"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "manual_skeleton deve conter 'expected_acts' ou 'acts'.".to_string())?;
+
+    if acts_val.is_empty() {
+        return Err("manual_skeleton deve conter ao menos 1 ato.".to_string());
+    }
+
+    let mut skel = NarrativeSkeleton::new(premise, literary_style);
+    for (idx, a) in acts_val.iter().enumerate() {
+        let act_num = a["act_number"].as_u64().unwrap_or((idx + 1) as u64) as u32;
+        let title = a["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Ato sem título")
+            .to_string();
+        let synopsis = a["synopsis"].as_str().unwrap_or(premise).to_string();
+        let milestones = a
+            .get("expected_milestones")
+            .and_then(|m| m.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        skel.expected_acts.push(SkeletonNode {
+            id: a["id"].as_str().map(|s| s.to_string()).unwrap_or_else(|| format!("act_{}", act_num)),
+            act_number: act_num,
+            title,
+            synopsis,
+            expected_milestones: milestones,
+            completed: a["completed"].as_bool().unwrap_or(false),
+            arc_name: a["arc_name"].as_str().map(|s| s.to_string()),
+            arc_number: a["arc_number"].as_u64().map(|n| n as u32),
+            boss_name: a["boss_name"].as_str().map(|s| s.to_string()),
+            battle_intensity: a["battle_intensity"].as_str().map(|s| s.to_string()),
+        });
+    }
+    Ok(skel)
+}
+
+fn build_ready_made_catalog() -> Vec<Value> {
+    let mut catalog = vec![
+        json!({
+            "id": "preset_roleplay_masquerade",
+            "title": "O Baile das Máscaras de Veludo",
+            "style": "roleplay",
+            "literary_style": "Intriga Cortesã & Mistério",
+            "premise": "Na capital flutuante de Vaeloria, o Arquiduque foi envenenado às vésperas do Grande Baile do Solstício. Cinco facções rivais disputam o selo real entre sussurros, chantagens e pactos secretos.",
+            "world_briefing": {
+                "public_premise": "O Arquiduque de Vaeloria agoniza e todas as grandes casas nobres são suspeitas durante o Grande Baile do Solstício.",
+                "world_setting": "Vaeloria, a Metrópole dos Canais Suspensos, onde máscaras douradas ocultam espiões, diplomatas e guildas arcanas.",
+                "active_conflicts": [
+                    "Conselho das Cinco Casas bloqueia os portões do palácio",
+                    "Guilda dos Espelhos negocia informações sobre o veneno"
+                ]
+            },
+            "recommended_party_size": "1-4",
+            "tags": ["roleplay", "intriga", "investigacao", "diplomacia"],
+            "published": true,
+            "source": "preset"
+        }),
+        json!({
+            "id": "preset_balanced_ash_crown",
+            "title": "A Coroa de Cinzas de Valdris",
+            "style": "balanced",
+            "literary_style": "Fantasia Épica",
+            "premise": "Após o colapso da muralha norte de Valdris, antigos selos rúnicos começaram a se partir. Os aventureiros devem negociar com os clãs da fronteira e explorar as criptas vulcânicas antes que o usurpador recupere a Coroa de Cinzas.",
+            "world_briefing": {
+                "public_premise": "Selos ancestrais ruíram na fronteira de Valdris, despertando disputas políticas e monstros sob as montanhas de cinza.",
+                "world_setting": "Reino de Valdris, terra de fortalezas de basalto, ordens de cavaleiros exaustos e ruínas élficas submersas.",
+                "active_conflicts": [
+                    "Clãs da Fronteira recusam enviar tropas sem garantias reais",
+                    "Batedores relatam patrulhas mortas-vivas nas criptas de basalto"
+                ]
+            },
+            "recommended_party_size": "1-5",
+            "tags": ["equilibrada", "exploracao", "fantasia", "combate"],
+            "published": true,
+            "source": "preset"
+        }),
+        json!({
+            "id": "preset_combat_iron_citadel",
+            "title": "O Cerco da Cidadela de Ferro",
+            "style": "combat",
+            "literary_style": "Fantasia Tática & Guerra",
+            "premise": "A legião de autômatos do General Kaelor tomou a Cidadela de Ferro e ativou as forjas de cerco. Uma força-tarefa de elite precisa romper as linhas de defesa, destruir os reatores rúnicos e derrubar o comandante.",
+            "world_briefing": {
+                "public_premise": "A Cidadela de Ferro caiu sob domínio de legiões mecanizadas e ameaça bombardear os vales vizinhos ao amanhecer.",
+                "world_setting": "Cidadela de Ferro, complexo militar de pontes metálicas, fossos de lava e guarnições fortificadas.",
+                "active_conflicts": [
+                    "Vanguarda de autômatos patrulha a ponte externa da cidadela",
+                    "Forjas de cerco aquecem para o ataque final"
+                ]
+            },
+            "recommended_party_size": "1-6",
+            "tags": ["combate", "tatico", "masmorra", "cerco"],
+            "published": true,
+            "source": "preset"
+        }),
+    ];
+
+    let dir = "data/premises";
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&content) {
+                        if val.get("published").and_then(|v| v.as_bool()) == Some(true) {
+                            let id = val["id"]
+                                .as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| {
+                                    path.file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("custom_premise")
+                                        .to_string()
+                                });
+                            let title = val["title"]
+                                .as_str()
+                                .unwrap_or("Campanha Publicada")
+                                .trim_start_matches('#')
+                                .trim()
+                                .to_string();
+                            let premise = val["premise"].as_str().unwrap_or("").to_string();
+                            let literary_style = val["literary_style"]
+                                .as_str()
+                                .unwrap_or("Fantasia")
+                                .to_string();
+                            let style = val["style"]
+                                .as_str()
+                                .unwrap_or("balanced")
+                                .to_string();
+                            let existing_briefing = val
+                                .get("world_briefing")
+                                .and_then(|wb| serde_json::from_value::<WorldBriefing>(wb.clone()).ok());
+                            let briefing = build_world_briefing(
+                                &title,
+                                &premise,
+                                &literary_style,
+                                &style,
+                                existing_briefing,
+                            );
+
+                            catalog.push(json!({
+                                "id": id,
+                                "title": title,
+                                "style": style,
+                                "literary_style": literary_style,
+                                "premise": premise,
+                                "world_briefing": briefing,
+                                "tags": val.get("tags").cloned().unwrap_or_else(|| json!([])),
+                                "custom_monsters": val.get("custom_monsters").cloned().unwrap_or_else(|| json!([])),
+                                "published": true,
+                                "source": "data_premises"
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    catalog
+}
+
+fn find_ready_made_campaign(id: &str) -> Option<Value> {
+    build_ready_made_catalog()
+        .into_iter()
+        .find(|item| item["id"].as_str() == Some(id))
+}
+
+pub async fn list_ready_made_campaigns() -> (StatusCode, Json<Value>) {
+    let campaigns = build_ready_made_catalog();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "campaigns": campaigns
+        })),
+    )
+}
+
 pub async fn get_or_load_campaign(
     state: &ServerState,
     campaign_id: &str,
@@ -73,13 +676,20 @@ pub async fn get_or_load_campaign(
     if std::path::Path::new(&manifest_path).exists() {
         if let Ok(content) = std::fs::read_to_string(&manifest_path) {
             if let Ok(manifest_val) = serde_json::from_str::<Value>(&content) {
+                let fallback_code: String = campaign_id.chars().take(4).collect();
                 let room_code = manifest_val["room_code"]
                     .as_str()
-                    .unwrap_or_else(|| &campaign_id[..4.min(campaign_id.len())])
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(fallback_code)
                     .to_uppercase();
 
                 let mut loaded_camp = CampaignState::with_id_and_room(campaign_id, &room_code);
                 let _ = loaded_camp.load_manifest();
+                loaded_camp.world_prologue = loaded_camp
+                    .manifest
+                    .as_ref()
+                    .and_then(|m| m.world_prologue.clone());
                 let _ = loaded_camp.load_active_scene();
                 hydrate_campaign_active_scene(&mut loaded_camp);
                 let arc_c = Arc::new(RwLock::new(loaded_camp));
@@ -107,6 +717,46 @@ pub async fn get_or_load_campaign(
                 return Some(arc_c);
             }
         }
+    }
+
+    // Auto-bootstrap demo campaigns if requested by frontend or tests
+    if campaign_id == "default_campaign" || campaign_id == "campaign_alpha" {
+        let room_code = "0000";
+        let demo_camp = create_demo_campaign_state(campaign_id, room_code);
+        let arc_c = Arc::new(RwLock::new(demo_camp));
+
+        state
+            .campaigns
+            .write()
+            .await
+            .insert(campaign_id.to_string(), arc_c.clone());
+        state
+            .rooms
+            .write()
+            .await
+            .insert(room_code.to_string(), arc_c.clone());
+        if campaign_id == "campaign_alpha" {
+            state
+                .rooms
+                .write()
+                .await
+                .entry("CAMP".to_string())
+                .or_insert_with(|| arc_c.clone());
+        }
+
+        let mut channels = state.channels.write().await;
+        channels
+            .entry(room_code.to_string())
+            .or_insert_with(|| broadcast::channel(100).0);
+        channels
+            .entry("CAMP".to_string())
+            .or_insert_with(|| broadcast::channel(100).0);
+
+        println!(
+            ">>> [CAMPAIGN] Campanha demo criada dinamicamente sob demanda: ID={}, Sala=#{}",
+            campaign_id, room_code
+        );
+        return Some(arc_c);
     }
 
     None
@@ -144,6 +794,13 @@ pub async fn get_or_load_campaign_by_room(
         }
     }
 
+    // Fallback para salas de demonstração
+    if room_code == "0000" {
+        return get_or_load_campaign(state, "default_campaign").await;
+    } else if room_code.eq_ignore_ascii_case("CAMP") {
+        return get_or_load_campaign(state, "campaign_alpha").await;
+    }
+
     None
 }
 
@@ -177,12 +834,138 @@ pub async fn analyze_premise(
     }
 }
 
+pub async fn evaluate_party(
+    Path(campaign_id): Path<String>,
+    State(state): State<ServerState>,
+) -> (StatusCode, Json<Value>) {
+    let (premise, requirements, party_heroes) = {
+        let campaigns = state.campaigns.read().await;
+        let Some(camp_arc) = campaigns.get(&campaign_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "status": "error", "message": "Campanha não encontrada" })),
+            );
+        };
+        let camp = camp_arc.read().await;
+        let premise = camp
+            .manifest
+            .as_ref()
+            .map(|m| m.premise.clone())
+            .unwrap_or_default();
+        let requirements: Vec<String> = Vec::new();
+
+        let party_heroes: Vec<Value> = camp
+            .manifest
+            .as_ref()
+            .map(|m| {
+                m.player_slots
+                    .iter()
+                    .map(|slot| {
+                        json!({
+                            "player_name": slot.player_name,
+                            "class": slot.class_name,
+                            "is_host": slot.is_host,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        (premise, requirements, party_heroes)
+    };
+
+    match state
+        .skeleton_agent
+        .evaluate_party_requirements(&premise, &requirements, &party_heroes)
+        .await
+    {
+        Ok(evaluation) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "evaluation": evaluation })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "message": format!("Erro ao avaliar grupo: {}", e) })),
+        ),
+    }
+}
+
+pub async fn get_campaign_meta(
+    Path(campaign_id): Path<String>,
+    State(state): State<ServerState>,
+) -> (StatusCode, Json<Value>) {
+    let campaigns = state.campaigns.read().await;
+    let Some(camp_arc) = campaigns.get(&campaign_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "status": "error", "message": "Campanha não encontrada" })),
+        );
+    };
+    let camp = camp_arc.read().await;
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "meta_state": camp.meta_state })),
+    )
+}
+
+pub async fn update_campaign_meta(
+    Path(campaign_id): Path<String>,
+    State(state): State<ServerState>,
+    Json(meta): Json<crate::state::CampaignMetaState>,
+) -> (StatusCode, Json<Value>) {
+    let campaigns = state.campaigns.read().await;
+    let Some(camp_arc) = campaigns.get(&campaign_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "status": "error", "message": "Campanha não encontrada" })),
+        );
+    };
+    let mut camp = camp_arc.write().await;
+    camp.meta_state = meta.clone();
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "meta_state": camp.meta_state })),
+    )
+}
+
+pub async fn parse_homebrew_batch(
+    State(state): State<ServerState>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let raw_text = body
+        .get("raw_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+
+    if raw_text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "message": "Campo 'raw_text' é obrigatório." })),
+        );
+    }
+
+    match state
+        .skeleton_agent
+        .parse_and_review_homebrew_batch(raw_text)
+        .await
+    {
+        Ok(homebrew) => (
+            StatusCode::OK,
+            Json(json!({ "status": "ok", "homebrew": homebrew })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "message": format!("Erro ao revisar homebrews: {}", e) })),
+        ),
+    }
+}
+
 pub async fn create_campaign(
     headers: HeaderMap,
     State(state): State<ServerState>,
     Json(req): Json<CreateCampaignRequest>,
 ) -> (StatusCode, Json<Value>) {
-    // Autenticação opcional: Host pode ter conta SaaS ou entrar anonimamente via UUID de convite
     let auth_user_opt = if let Some(token) = extract_bearer_token(&headers) {
         state.user_store.get_user_by_token(&token).await
     } else {
@@ -190,19 +973,130 @@ pub async fn create_campaign(
     };
 
     if let Some(ref auth_user) = auth_user_opt {
-        println!(">>> [CAMPAIGN] Host autenticado '{}' ({}, plano: {}) criando nova sessão...", auth_user.name, auth_user.email, auth_user.plan);
+        println!(
+            ">>> [CAMPAIGN] Host autenticado '{}' ({}, plano: {}) criando nova sessão...",
+            auth_user.name, auth_user.email, auth_user.plan
+        );
     } else {
         println!(">>> [CAMPAIGN] Host anônimo criando sessão com UUID de convite...");
     }
+
+    let origin = match normalize_origin(
+        req.origin.as_deref(),
+        req.manual_skeleton.is_some(),
+        req.ready_made_id.is_some(),
+    ) {
+        Ok(o) => o,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "error", "message": msg })),
+            )
+        }
+    };
+
+    // Se origin == "ready_made" e ready_made_id foi informado, carrega do catálogo
+    let ready_made_item = if origin == "ready_made" {
+        if let Some(ref rid) = req.ready_made_id {
+            match find_ready_made_campaign(rid) {
+                Some(item) => Some(item),
+                None => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({
+                            "status": "error",
+                            "message": format!("Campanha pronta '{}' não encontrada no catálogo.", rid)
+                        })),
+                    )
+                }
+            }
+        } else if req.premise.trim().is_empty() {
+            build_ready_made_catalog().into_iter().next()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let effective_title = req
+        .title
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            ready_made_item
+                .as_ref()
+                .and_then(|i| i["title"].as_str().map(|s| s.to_string()))
+        })
+        .unwrap_or_else(|| "Crônica sem Título".to_string());
+
+    let effective_premise = if !req.premise.trim().is_empty() {
+        req.premise.clone()
+    } else if let Some(ref item) = ready_made_item {
+        item["premise"].as_str().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+
+    if effective_premise.trim().is_empty() && origin != "skeleton" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "message": "A premissa da campanha não pode estar vazia."
+            })),
+        );
+    }
+
+    let effective_literary_style = if !req.literary_style.trim().is_empty() {
+        req.literary_style.clone()
+    } else if let Some(ref item) = ready_made_item {
+        item["literary_style"]
+            .as_str()
+            .unwrap_or("Fantasia Épica")
+            .to_string()
+    } else {
+        "Fantasia Épica".to_string()
+    };
+
+    let effective_style = match normalize_style(
+        req.style.as_deref().or_else(|| {
+            ready_made_item
+                .as_ref()
+                .and_then(|i| i["style"].as_str())
+        }),
+        &req.story_focus,
+        req.dramatic_focus_slider,
+    ) {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "error", "message": msg })),
+            )
+        }
+    };
+
+    let party_len = req.party.as_ref().map(|p| p.len()).unwrap_or(0);
+    let effective_mode = match normalize_mode(req.mode.as_deref(), party_len) {
+        Ok(m) => m,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "error", "message": msg })),
+            )
+        }
+    };
 
     let campaign_id = uuid::Uuid::new_v4().to_string();
     let room_code = generate_4letter_room_code();
     let host_id = format!("player_host_{}", &uuid::Uuid::new_v4().to_string()[..6]);
     let host_code = generate_4letter_player_code();
 
-    // 1. Determina composição completa do grupo (1 a 4 heróis)
+    // 1. Determina composição inicial de slots (e lobby_heroes se party explícita foi enviada)
     let mut player_slots = Vec::new();
     let mut player_ids = Vec::new();
+    let mut initial_lobby_heroes = Vec::new();
 
     if let Some(ref party) = req.party.as_ref().filter(|p| !p.is_empty()) {
         for (i, hero) in party.iter().enumerate() {
@@ -210,18 +1104,33 @@ pub async fn create_campaign(
             let hero_name = hero["name"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(if i == 0 { &req.host_player_name } else { "Herói" })
+                .unwrap_or(if i == 0 && !req.host_player_name.trim().is_empty() {
+                    &req.host_player_name
+                } else {
+                    "Herói"
+                })
                 .to_string();
             let hero_class = hero["class"]
                 .as_str()
+                .or_else(|| hero["className"].as_str())
+                .or_else(|| hero["class_name"].as_str())
                 .or_else(|| hero["character_class"].as_str())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(if i == 0 { &req.host_class } else { "Fighter" })
+                .unwrap_or(if i == 0 && !req.host_class.trim().is_empty() {
+                    &req.host_class
+                } else {
+                    "Fighter"
+                })
                 .to_string();
+            let hero_race = hero["race"].as_str().unwrap_or("Humano").to_string();
             let p_id = if i == 0 {
                 host_id.clone()
             } else {
-                format!("player_{}_{}", p_num, &uuid::Uuid::new_v4().to_string()[..6])
+                format!(
+                    "player_{}_{}",
+                    p_num,
+                    &uuid::Uuid::new_v4().to_string()[..6]
+                )
             };
             let p_code = if i == 0 {
                 host_code.clone()
@@ -232,21 +1141,45 @@ pub async fn create_campaign(
             let slot = PlayerSlot {
                 player_number: p_num,
                 player_id: p_id.clone(),
-                player_name: hero_name,
-                class_name: hero_class,
+                player_name: hero_name.clone(),
+                class_name: hero_class.clone(),
                 player_code: p_code,
                 is_host: i == 0,
             };
+
+            initial_lobby_heroes.push(LobbyHeroSelection {
+                hero_id: p_id.clone(),
+                owner_player_id: if effective_mode == "solo" {
+                    host_id.clone()
+                } else {
+                    p_id.clone()
+                },
+                name: hero_name,
+                race: hero_race,
+                class_name: hero_class,
+                avatar_url: hero["avatar_url"].as_str().map(|s| s.to_string()),
+                stats: hero.get("stats").cloned().unwrap_or_else(|| json!({})),
+            });
 
             player_slots.push(slot);
             player_ids.push(p_id);
         }
     } else {
+        let host_name = if req.host_player_name.trim().is_empty() {
+            "Anfitrião".to_string()
+        } else {
+            req.host_player_name.clone()
+        };
+        let host_class = if req.host_class.trim().is_empty() {
+            "Adventurer".to_string()
+        } else {
+            req.host_class.clone()
+        };
         let host_slot = PlayerSlot {
             player_number: 1,
             player_id: host_id.clone(),
-            player_name: req.host_player_name.clone(),
-            class_name: req.host_class.clone(),
+            player_name: host_name,
+            class_name: host_class,
             player_code: host_code.clone(),
             is_host: true,
         };
@@ -254,255 +1187,152 @@ pub async fn create_campaign(
         player_ids.push(host_id.clone());
     }
 
-    // 2. Constrói premissa enriquecida com os monstros customizados se informados ou extraídos da premissa
+    // 2. Monstros customizados (do request, da campanha pronta ou análise determinística)
     let mut effective_monsters = req.custom_monsters.clone();
     if effective_monsters.is_empty() {
+        if let Some(ref item) = ready_made_item {
+            if let Some(monsters) = item.get("custom_monsters").and_then(|m| m.as_array()) {
+                effective_monsters = monsters.clone();
+            }
+        }
+    }
+    if effective_monsters.is_empty() && state.skeleton_agent.has_llm() {
         let analysis = state
             .skeleton_agent
-            .analyze_premise_requirements(&req.premise, &req.literary_style, req.dramatic_focus_slider.unwrap_or(10))
+            .analyze_premise_requirements(
+                &effective_premise,
+                &effective_literary_style,
+                req.dramatic_focus_slider.unwrap_or(10),
+            )
             .await
-            .unwrap_or_else(|_| SkeletonAgent::deterministic_premise_analysis(&req.premise, req.dramatic_focus_slider.unwrap_or(10)));
+            .unwrap_or_else(|_| {
+                SkeletonAgent::deterministic_premise_analysis(
+                    &effective_premise,
+                    req.dramatic_focus_slider.unwrap_or(10),
+                )
+            });
         if let Some(monsters) = analysis.get("custom_monsters").and_then(|m| m.as_array()) {
             effective_monsters = monsters.clone();
         }
     }
 
-    let mut enriched_premise = req.premise.clone();
+    let mut enriched_premise = effective_premise.clone();
+    // Designação explícita (ou criador da party por padrão) do protagonista para a IA
+    let explicit_protagonist = req
+        .protagonist_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            req.party.as_ref().and_then(|party| {
+                party.iter().find_map(|hero| {
+                    let is_prot = hero["is_protagonist"].as_bool().unwrap_or(false)
+                        || hero["isProtagonist"].as_bool().unwrap_or(false);
+                    if is_prot {
+                        hero["name"].as_str().map(|s| s.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+
+    let protagonist_slot = explicit_protagonist
+        .as_deref()
+        .and_then(|name| {
+            player_slots
+                .iter()
+                .find(|s| s.player_name.eq_ignore_ascii_case(name))
+        })
+        .or_else(|| player_slots.iter().find(|s| s.is_host))
+        .or_else(|| player_slots.first());
+
+    if let Some(slot) = protagonist_slot {
+        enriched_premise.push_str(&format!(
+            "\n\n[PROTAGONISTA DESIGNADO]: {} (classe: {}). Sempre que a premissa mencionar 'o protagonista' ou 'um protagonista', refira-se diretamente a {}.\n",
+            slot.player_name, slot.class_name, slot.player_name
+        ));
+    }
+
     if !effective_monsters.is_empty() {
         enriched_premise.push_str("\n\n[MONSTROS / ANTAGONISTAS HOMEBREW REGISTRADOS NA PREMISSA]:\n");
         for (i, m) in effective_monsters.iter().enumerate() {
             let m_name = m["name"].as_str().unwrap_or("Monstro Homebrew");
-            let m_cr = m["challenge_rating"].as_str().or_else(|| m["cr"].as_str()).unwrap_or("?");
+            let m_cr = m["challenge_rating"]
+                .as_str()
+                .or_else(|| m["cr"].as_str())
+                .unwrap_or("?");
             let m_desc = m["description"].as_str().unwrap_or("");
             enriched_premise.push_str(&format!(
                 "- Monstro #{}: {} (ND: {}). Detalhes / Poderes: {}\n",
-                i + 1, m_name, m_cr, m_desc
+                i + 1,
+                m_name,
+                m_cr,
+                m_desc
             ));
         }
     }
 
-    // 3. Foco dramático ajustado pelo slider contínuo (1 a 20) ou rolagem D20
-    let effective_focus = if let Some(slider_val) = req.dramatic_focus_slider {
-        println!(">>> [CAMPAIGN] Slider Dramático Contínuo D20: {}/20", slider_val);
-        if slider_val <= 6 {
-            "roleplay"
-        } else if slider_val >= 14 {
-            "combat"
-        } else {
-            "balanced"
+    // 3. Gera ou carrega o Esqueleto Narrativo Oculto
+    let hidden_skeleton = if origin == "skeleton" {
+        let Some(ref manual_val) = req.manual_skeleton else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "status": "error",
+                    "message": "Quando origin == 'skeleton', o campo 'manual_skeleton' é obrigatório."
+                })),
+            );
+        };
+        match parse_manual_skeleton(manual_val, &effective_premise, &effective_literary_style) {
+            Ok(s) => s,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "status": "error", "message": msg })),
+                )
+            }
         }
-    } else if req.story_focus == "d20" {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let secret_roll: u32 = rng.gen_range(1..=20);
-        println!(">>> [SEGREDO DO MESTRE - NÃO MOSTRADO AO GRUPO] Rolagem oculta D20 do Destino: {}/20 (<=10: Foco Roleplay, >=11: Foco Batalhas)", secret_roll);
-        if secret_roll <= 10 {
-            "roleplay"
-        } else {
-            "combat"
-        }
+    } else if state.skeleton_agent.has_llm() {
+        state
+            .skeleton_agent
+            .generate_skeleton(
+                &enriched_premise,
+                &effective_literary_style,
+                &req.ai_creative_freedom,
+                &effective_style,
+            )
+            .await
+            .unwrap_or_else(|_| {
+                build_deterministic_skeleton(
+                    &effective_title,
+                    &enriched_premise,
+                    &effective_literary_style,
+                    &effective_style,
+                )
+            })
     } else {
-        req.story_focus.as_str()
+        build_deterministic_skeleton(
+            &effective_title,
+            &enriched_premise,
+            &effective_literary_style,
+            &effective_style,
+        )
     };
 
-    // 4. Gera o Esqueleto Narrativo Oculto via IA com o conhecimento dos monstros, arcos e foco dramático
-    let hidden_skeleton = state
-        .skeleton_agent
-        .generate_skeleton(&enriched_premise, &req.literary_style, &req.ai_creative_freedom, effective_focus)
-        .await
-        .unwrap_or_else(|_| crate::narrative::skeleton::NarrativeSkeleton::new(&enriched_premise, &req.literary_style));
-
-    let manifest = CampaignManifest {
-        campaign_id: campaign_id.clone(),
-        room_code: room_code.clone(),
-        host_player_id: host_id.clone(),
-        player_ids: player_ids.clone(),
-        player_slots: player_slots.clone(),
-        premise: req.premise.clone(),
-        literary_style: req.literary_style.clone(),
-        hidden_skeleton: hidden_skeleton.clone(),
-        created_at: chrono::Utc::now().to_rfc3339(),
-        status: "active".to_string(),
-        custom_monsters: effective_monsters.clone(),
-        world_prologue: None,
-    };
-
-    let mut campaign = CampaignState::with_id_and_room(&campaign_id, &room_code);
-    campaign.manifest = Some(manifest.clone());
-    let _ = campaign.save_manifest();
-
-    // 5. Cria fichas de todos os heróis do grupo e dos Monstros no EntityStore
-    if let Ok(entity_store) = campaign.get_entity_store() {
-        if let Some(ref party) = req.party.as_ref().filter(|p| !p.is_empty()) {
-            for (i, hero) in party.iter().enumerate() {
-                let slot = &player_slots[i];
-                let hero_race = hero["race"].as_str().unwrap_or("Humano").to_string();
-                let mut hero_sheet = WorldEntitySheet::new(
-                    &slot.player_id,
-                    &slot.player_name,
-                    EntityType::Player,
-                    &format!("Herói {} ({}), jogador {}", slot.class_name, hero_race, slot.player_number),
-                );
-
-                let mut dnd_stats = EntityDndStats::default();
-                let vitals_hp = hero.get("vitals").and_then(|v| v.get("hpMax")).and_then(|v| v.as_i64());
-                let vitals_curr_hp = hero.get("vitals").and_then(|v| v.get("hpCurrent")).and_then(|v| v.as_i64());
-                let direct_hp = hero["hp"].as_i64().or_else(|| hero["max_hp"].as_i64());
-                if let Some(hp) = vitals_hp.or(direct_hp) {
-                    dnd_stats.max_hp = hp as i32;
-                    dnd_stats.current_hp = vitals_curr_hp.unwrap_or(hp) as i32;
-                }
-
-                let vitals_ac = hero.get("vitals").and_then(|v| v.get("armorClass")).and_then(|v| v.as_i64());
-                let direct_ac = hero["ac"].as_i64().or_else(|| hero["armor_class"].as_i64());
-                let extracted_ac = vitals_ac.or(direct_ac).map(|a| a as i32).unwrap_or(0);
-                dnd_stats.armor_class = if extracted_ac > 0 {
-                    extracted_ac
-                } else {
-                    match slot.class_name.to_lowercase().as_str() {
-                        "fighter" | "guerreiro" | "paladin" | "paladino" => 18,
-                        "cleric" | "clérigo" | "clerigo" => 18,
-                        "barbarian" | "bárbaro" | "barbaro" => 15,
-                        "ranger" | "patrulheiro" | "rogue" | "ladino" | "monk" | "monge" => 15,
-                        "druid" | "druida" | "bard" | "bardo" | "warlock" | "bruxo" => 14,
-                        _ => 12,
-                    }
-                };
-
-                let vitals_init = hero.get("vitals").and_then(|v| v.get("initiativeModifier")).and_then(|v| v.as_i64());
-                let direct_init = hero["initiative_modifier"].as_i64();
-                if let Some(init) = vitals_init.or(direct_init) {
-                    dnd_stats.ability_scores.insert("DEX".to_string(), 10 + (init as i32 * 2));
-                }
-
-                hero_sheet.dnd_stats = Some(dnd_stats);
-                hero_sheet.custom_flags.insert("class_name".to_string(), json!(slot.class_name));
-                hero_sheet.custom_flags.insert("full_sheet".to_string(), hero.clone());
-                let _ = entity_store.save_player_entity(&hero_sheet);
-            }
-        } else {
-            let mut host_sheet = WorldEntitySheet::new(
-                &host_id,
-                &req.host_player_name,
-                EntityType::Player,
-                &format!("Líder do Grupo / Anfitrião ({})", req.host_class),
-            );
-            host_sheet.dnd_stats = Some(EntityDndStats::default());
-            let _ = entity_store.save_player_entity(&host_sheet);
-        }
-
-        for (idx, m) in effective_monsters.iter().enumerate() {
-            let m_name = m["name"].as_str().unwrap_or("Monstro Homebrew");
-            let m_id = format!("custom_boss_{}_{}", idx + 1, m_name.to_lowercase().replace(' ', "_"));
-            let m_desc = m["description"].as_str().unwrap_or("Monstro Homebrew da Campanha");
-
-            let mut monster_sheet = WorldEntitySheet::new(
-                &m_id,
-                m_name,
-                EntityType::Npc,
-                m_desc,
-            );
-
-            let hp = m["hp"].as_i64().unwrap_or(100) as i32;
-            let ac = m["ac"].as_i64().unwrap_or(15) as i32;
-            let mut scores = std::collections::HashMap::new();
-
-            let stats_obj = m.get("stats").or_else(|| m.get("ability_scores"));
-            if let Some(s) = stats_obj.and_then(|v| v.as_object()) {
-                for (k, v) in s {
-                    if let Some(val) = v.as_i64() {
-                        scores.insert(k.to_uppercase(), val as i32);
-                    }
-                }
-            } else {
-                scores.insert("STR".to_string(), m["str"].as_i64().unwrap_or(10) as i32);
-                scores.insert("DEX".to_string(), m["dex"].as_i64().unwrap_or(10) as i32);
-                scores.insert("CON".to_string(), m["con"].as_i64().unwrap_or(10) as i32);
-                scores.insert("INT".to_string(), m["int"].as_i64().unwrap_or(10) as i32);
-                scores.insert("WIS".to_string(), m["wis"].as_i64().unwrap_or(10) as i32);
-                scores.insert("CHA".to_string(), m["cha"].as_i64().unwrap_or(10) as i32);
-            }
-
-            let mut dnd_stats = EntityDndStats::default();
-            dnd_stats.max_hp = hp;
-            dnd_stats.current_hp = hp;
-            dnd_stats.armor_class = ac;
-            dnd_stats.ability_scores = scores;
-
-            monster_sheet.dnd_stats = Some(dnd_stats);
-            monster_sheet.custom_flags.insert("is_homebrew_boss".to_string(), json!(true));
-            monster_sheet.custom_flags.insert("homebrew_raw".to_string(), m.clone());
-
-            let _ = entity_store.save_world_entity(&monster_sheet);
-            println!(">>> [CAMPAIGN] Monstro Homebrew (Jogador/Premissa) registrado no EntityStore: {} (ID: {})", m_name, m_id);
-        }
-
-        let effective_names: std::collections::HashSet<String> = effective_monsters.iter()
-            .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(|s| s.trim().to_lowercase()))
-            .collect();
-
-        for (idx, b) in hidden_skeleton.homebrew_bosses.iter().enumerate() {
-            let b_name = b["name"].as_str().unwrap_or("Boss Homebrew da IA");
-            let norm_name = b_name.trim().to_lowercase();
-            if effective_names.contains(&norm_name) {
-                println!(">>> [CAMPAIGN] Boss Homebrew da IA ignorado por duplicidade com monstro da premissa: {}", b_name);
-                continue;
-            }
-            let b_id = format!("ai_boss_{}_{}", idx + 1, norm_name.replace(' ', "_"));
-            let b_desc = b["description"].as_str().unwrap_or("Boss Homebrew gerado autonomamente pelo Mestre");
-
-            let mut boss_sheet = WorldEntitySheet::new(
-                &b_id,
-                b_name,
-                EntityType::Npc,
-                b_desc,
-            );
-
-            let hp = b["hp"].as_i64().unwrap_or(120) as i32;
-            let ac = b["ac"].as_i64().unwrap_or(16) as i32;
-            let mut scores = std::collections::HashMap::new();
-            scores.insert("STR".to_string(), b["str"].as_i64().unwrap_or(12) as i32);
-            scores.insert("DEX".to_string(), b["dex"].as_i64().unwrap_or(14) as i32);
-            scores.insert("CON".to_string(), b["con"].as_i64().unwrap_or(14) as i32);
-            scores.insert("INT".to_string(), b["int"].as_i64().unwrap_or(14) as i32);
-            scores.insert("WIS".to_string(), b["wis"].as_i64().unwrap_or(12) as i32);
-            scores.insert("CHA".to_string(), b["cha"].as_i64().unwrap_or(16) as i32);
-
-            let mut dnd_stats = EntityDndStats::default();
-            dnd_stats.max_hp = hp;
-            dnd_stats.current_hp = hp;
-            dnd_stats.armor_class = ac;
-            dnd_stats.ability_scores = scores;
-
-            boss_sheet.dnd_stats = Some(dnd_stats);
-            boss_sheet.custom_flags.insert("is_homebrew_boss".to_string(), json!(true));
-            boss_sheet.custom_flags.insert("created_by_ai".to_string(), json!(true));
-            boss_sheet.custom_flags.insert("homebrew_raw".to_string(), b.clone());
-
-            let _ = entity_store.save_world_entity(&boss_sheet);
-            println!(">>> [CAMPAIGN] Boss Homebrew (IA Autônomo) registrado no EntityStore: {} (ID: {})", b_name, b_id);
-        }
-    }
-
-    let prologue_instruction = "Você é o Mestre Escritor, Historiador Cósmico e Mitólogo de Ficção de Alta Fantasia D&D 5e (Gemini Flash-Lite). \
-Sua missão inegociável é escrever uma GRANDE INTRODUÇÃO HISTÓRICA E WORLDBUILDING ÉPICO DO MUNDO (um texto longo, cadenciado, denso e substancial, com 6 a 8 parágrafos profundos). \
-O leitor PRECISA entender a totalidade do mundo, seu mapa geopolítico, a sociedade, as lendas ancestrais e a decadência das eras ANTES de qualquer aproximação dos heróis. \
-NUNCA comece focando direto em uma caverna, emboscada ou masmorra rasa. Comece com a magnitude do mundo e a história pregressa dos continentes! \
-\
-ESTRUTURA OBRIGATÓRIA E SEQUENCIAL DO WORLDBUILDING: \
-1. O CONTINENTE, A GEOPOLÍTICA E AS ERAS PASSADAS: \
-   Dê nome ao reino ou continente. Estabeleça a história ancestral: quem governava este mundo há séculos ou milênios? Quais impérios prosperaram, quais deuses ou entidades cósmicas caminharam sobre estas terras e que catástrofe ou cisão quebrou a era dourada deixando as cicatrizes que moldam a geografia e as fronteiras políticas atuais. \
-2. A SOCIEDADE, AS CIDADES E A TENSÃO COTIDIANA: \
-   Explique a estrutura social e a geopolítica do presente: como os reinos, cortes decadentes, guildas mercantes e santuários religiosos coexistem ou rivalizam. O que o povo comum nas tabernas e vilarejos sussurra com medo? Qual é a atmosfera de paranoia, declínio econômico, praga espiritual ou tirania que corrói os alicerces da civilização? \
-3. A HISTÓRIA OCULTA POR TRÁS DA PREMISSA & AS FORÇAS EM MOVIMENTO: \
-   Aprofunde a premissa fornecida: não a resuma, mas expanda o lore do mundo ao redor dela. Quais forças antagônicas, pactos esquecidos, conspirações da nobreza ou poderes sombrios estão tramando nas sombras? Por que os exércitos ou regentes falharam em conter a corrupção? \
-4. A COMITIVA DOS HERÓIS NA TAPEÇARIA DO MUNDO: \
-   Introduza nominalmente CADA UM dos heróis da comitiva fornecidos (com suas respectivas classes e papéis). Explique como suas origens no reino, seus juramentos, suas feridas pregressas ou seus laços de honra colidiram com o destino do continente. Por que este grupo específico de aventureiros aceitou carregar o fardo desta saga quando outros recuaram? \
-5. O LIMIAR DO ATO I — A CHEGADA AO PALCO DA CRISE: \
-   Somente agora, com a grandiosidade e a tragédia do mundo perfeitamente estabelecidas, a câmera narrativa desce para o cenário imediato do Ato I. Descreva o peso do silêncio, o clima implacável e o momento tenso em que os heróis cruzam a fronteira e avistam os primeiros indícios diretos da ameaça iminente. \
-\
-DIRETRIZ DE ESTILO: \
-Escreva prosa literária de alta densidade em português brasileiro culto, rica em vocabulário sensorial, metáforas mitológicas, cadência épica e maturidade dramática. NUNCA use quebras metalinguísticas, notas de rodapé, tópicos numerados ou saudações. Entregue uma verdadeira crônica de abertura de livro de fantasia épica.";
+    // 4. Constrói Briefing do Mundo (público para o lobby, sem vazar o esqueleto secreto)
+    let existing_briefing = ready_made_item.as_ref().and_then(|item| {
+        item.get("world_briefing")
+            .and_then(|wb| serde_json::from_value::<WorldBriefing>(wb.clone()).ok())
+    });
+    let world_briefing = build_world_briefing(
+        &effective_title,
+        &effective_premise,
+        &effective_literary_style,
+        &effective_style,
+        existing_briefing,
+    );
 
     let current_act_number = hidden_skeleton
         .current_act()
@@ -512,153 +1342,1059 @@ Escreva prosa literária de alta densidade em português brasileiro culto, rica 
         .current_act()
         .map(|a| a.title.clone())
         .unwrap_or_else(|| "Ato I: O Despertar".to_string());
-    let current_act_synopsis = hidden_skeleton
-        .current_act()
-        .map(|a| a.synopsis.clone())
-        .unwrap_or_else(|| req.premise.clone());
 
-    let mut party_summary = String::new();
-    for slot in &player_slots {
-        party_summary.push_str(&format!("- {} (Classe: {})\n", slot.player_name, slot.class_name));
-    }
+    let effective_starting_level = req.starting_level.unwrap_or(1).clamp(1, 20);
 
-    let prologue_prompt = format!(
-        "LORE COMPLETO & PREMISSA DA CAMPANHA:\n{}\n\nESTILO / TOM LITERÁRIO:\n{}\n\nPRIMEIRO ATO PLANEJADO: {} — {}\n\nCOMITIVA DE AVENTUREIROS (Nomear e integrar nominalmente TODOS):\n{}\n\nEscreva agora a Grande Crônica de Abertura e Worldbuilding do Mundo, contextualizando profundamente a história do reino, a geopolítica e as eras passadas antes de convergir para a chegada dos heróis ao Primeiro Ato.",
-        req.premise,
-        req.literary_style,
-        current_act_title,
-        current_act_synopsis,
-        party_summary
-    );
-
-    let party_names = player_slots.iter().map(|s| s.player_name.as_str()).collect::<Vec<_>>().join(", ");
-    let dense_prologue = match state.skeleton_agent.gemini.generate_narrative(&prologue_prompt, prologue_instruction).await {
-        Ok(text) if !text.trim().is_empty() => text,
-        _ => format!(
-            "Nas eras em que os primeiros impérios ergueram suas torres de mármore e ferro sobre estas terras, o equilíbrio entre as linhagens mortais e as forças ancestrais era guardado por juramentos sagrados. Séculos se passaram desde a Grande Ruptura, e as fronteiras dos reinos outrora gloriosos agora sangram sob o peso da decadência política, da ganância dos nobres e dos rumores de maquinações ocultas que operam nas sombras das cortes.\n\n\
-Hoje, o povo comum vive à sombra de um medo tácito. As estradas mercantes tornaram-se traiçoeiras, os templos ecoam preces silenciadas e os governantes ignoram os sinais celestiais de que uma tempestade irrevogável se aproxima. É neste cenário de tensão e fragilidade que os eventos de '{}' ganham forma, impulsionados pela premissa que ecoa pelos vales: {}.\n\n\
-Perante este abismo, uma comitiva improvável foi convocada pelos desígnios do destino. Os heróis {} carregam o peso de suas próprias convicções, classes e legados, unindo forças em um juramento silencioso para desvendar os segredos e enfrentar as trevas que os exércitos do reino não ousam confrontar.\n\n\
-Agora, ao cruzarem os limites conhecidos da civilização e ingressarem no limiar de '{}', o vento frio sopra sobre suas lâminas e mantos. O mundo ao redor pode ignorar o que está prestes a se desatar, mas para este grupo de aventureiros, o primeiro passo da jornada acaba de ser dado.",
-            current_act_title,
-            req.premise,
-            party_names,
-            current_act_title
-        )
+    let manifest = CampaignManifest {
+        campaign_id: campaign_id.clone(),
+        room_code: room_code.clone(),
+        host_player_id: host_id.clone(),
+        player_ids: player_ids.clone(),
+        player_slots: player_slots.clone(),
+        premise: effective_premise.clone(),
+        literary_style: effective_literary_style.clone(),
+        hidden_skeleton: hidden_skeleton.clone(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        status: "lobby".to_string(),
+        custom_monsters: effective_monsters.clone(),
+        world_prologue: None,
+        title: Some(effective_title.clone()),
+        origin: Some(origin.clone()),
+        style: Some(effective_style.clone()),
+        mode: Some(effective_mode.clone()),
+        world_briefing: Some(world_briefing.clone()),
+        lobby_heroes: initial_lobby_heroes.clone(),
+        epilogue: None,
+        owner_user_id: auth_user_opt.as_ref().map(|u| u.id.clone()),
+        member_user_ids: auth_user_opt.iter().map(|u| u.id.clone()).collect(),
+        starting_level: effective_starting_level,
     };
 
-    campaign.world_prologue = Some(dense_prologue.clone());
-    if let Some(ref mut m) = campaign.manifest {
-        m.world_prologue = Some(dense_prologue.clone());
-    }
+    let mut campaign = CampaignState::with_id_and_room(&campaign_id, &room_code);
+    campaign.manifest = Some(manifest);
     let _ = campaign.save_manifest();
 
-    if let Ok(mut chronicle) = campaign.get_chronicle_book() {
-        let mut initial_entry = crate::narrative::chronicle::ChronicleEntry::new(
-            current_act_number,
-            &format!("Prólogo — Ato {}: {}", current_act_number, current_act_title),
-            crate::narrative::chronicle::ChronicleEntryType::LiteraryChapter,
-            &dense_prologue,
-            Vec::new(),
-            player_ids.clone(),
-        );
-        let _ = chronicle.append_entry(&mut initial_entry);
-    }
-
-    let existing_players = campaign
-        .get_entity_store()
-        .and_then(|s| s.list_player_entities())
-        .unwrap_or_default();
-
-    let mut initial_participants = Vec::new();
-    for (i, slot) in player_slots.iter().enumerate() {
-        initial_participants.push(build_player_participant(
-            &slot.player_id,
-            &slot.player_name,
-            &slot.class_name,
-            i,
-            &existing_players,
-        ));
-    }
-
-    let mut first_scene = state
-        .environment_agent
-        .generate_dynamic_scene(
-            &campaign_id,
-            &enriched_premise,
-            &req.literary_style,
-            current_act_number,
-            &current_act_title,
-            &current_act_synopsis,
-            &hidden_skeleton.current_act().map(|a| a.expected_milestones.clone()).unwrap_or_default(),
-            &dense_prologue,
-            initial_participants,
-        )
-        .await;
-
-    let world_entities = campaign
-        .get_entity_store()
-        .and_then(|s| s.list_world_entities())
-        .unwrap_or_default();
-
-    let npc_participants = expand_and_build_npc_participants(
-        &first_scene.active_npcs,
-        current_act_number,
-        &effective_monsters,
-        &hidden_skeleton.homebrew_bosses,
-        &world_entities,
-    );
-
-    if let Ok(store) = campaign.get_entity_store() {
-        for np in &npc_participants {
-            if store.get_world_entity(&np.id).ok().flatten().is_none() {
-                let mut sheet = WorldEntitySheet::new(
-                    &np.id,
-                    &np.name,
-                    EntityType::Npc,
-                    &format!("Combatente na cena '{}' ({})", first_scene.title, first_scene.location),
-                );
-                let mut dnd = EntityDndStats::default();
-                dnd.max_hp = np.max_hp;
-                dnd.current_hp = np.current_hp;
-                dnd.armor_class = np.armor_class;
-                sheet.dnd_stats = Some(dnd);
-                let _ = store.save_world_entity(&sheet);
+    // 5. Persiste fichas iniciais se party explícita foi enviada + monstros homebrew
+    if let Ok(entity_store) = campaign.get_entity_store() {
+        if let Some(ref party) = req.party.as_ref().filter(|p| !p.is_empty()) {
+            for (i, hero) in party.iter().enumerate() {
+                let slot = &player_slots[i];
+                if hero.get("vitals").is_some() {
+                    let mut sheet = build_player_entity_from_sheet(&slot.player_id, slot.player_number, hero);
+                    sheet.custom_flags.insert("owner_player_id".to_string(), json!(host_id));
+                    if let Some(features) = hero.get("features") {
+                        sheet.custom_flags.insert("features".to_string(), features.clone());
+                    }
+                    if let Some(spells) = hero.get("spells") {
+                        sheet.custom_flags.insert("spells".to_string(), spells.clone());
+                    }
+                    if let Some(fs) = hero.get("fightingStyle") {
+                        sheet.custom_flags.insert("fighting_style".to_string(), fs.clone());
+                    }
+                    let _ = entity_store.save_player_entity(&sheet);
+                } else {
+                    let hero_race = hero["race"].as_str().unwrap_or("Humano").to_string();
+                    let mut hero_sheet = WorldEntitySheet::new(
+                        &slot.player_id,
+                        &slot.player_name,
+                        EntityType::Player,
+                        &format!(
+                            "Herói {} ({}), jogador {}",
+                            slot.class_name, hero_race, slot.player_number
+                        ),
+                    );
+                    let mut dnd_stats = EntityDndStats::default();
+                    let direct_hp = hero["hp"].as_i64().or_else(|| hero["max_hp"].as_i64());
+                    if let Some(hp) = direct_hp {
+                        dnd_stats.max_hp = hp as i32;
+                        dnd_stats.current_hp = hp as i32;
+                    }
+                    hero_sheet.dnd_stats = Some(dnd_stats);
+                    hero_sheet
+                        .custom_flags
+                        .insert("class_name".to_string(), json!(slot.class_name));
+                    hero_sheet
+                        .custom_flags
+                        .insert("race".to_string(), json!(hero_race));
+                    hero_sheet
+                        .custom_flags
+                        .insert("level".to_string(), json!(effective_starting_level));
+                    hero_sheet
+                        .custom_flags
+                        .insert("full_sheet".to_string(), hero.clone());
+                    let _ = entity_store.save_player_entity(&hero_sheet);
+                }
             }
+        }
+
+        for (idx, m) in effective_monsters.iter().enumerate() {
+            let m_name = m["name"].as_str().unwrap_or("Monstro Homebrew");
+            let m_id = format!(
+                "custom_boss_{}_{}",
+                idx + 1,
+                m_name.to_lowercase().replace(' ', "_")
+            );
+            let m_desc = m["description"]
+                .as_str()
+                .unwrap_or("Monstro Homebrew da Campanha");
+            let mut monster_sheet =
+                WorldEntitySheet::new(&m_id, m_name, EntityType::Npc, m_desc);
+            let mut dnd_stats = EntityDndStats::default();
+            dnd_stats.max_hp = m["hp"].as_i64().unwrap_or(100) as i32;
+            dnd_stats.current_hp = dnd_stats.max_hp;
+            dnd_stats.armor_class = m["ac"].as_i64().unwrap_or(15) as i32;
+            monster_sheet.dnd_stats = Some(dnd_stats);
+            monster_sheet
+                .custom_flags
+                .insert("is_homebrew_boss".to_string(), json!(true));
+            monster_sheet
+                .custom_flags
+                .insert("homebrew_raw".to_string(), m.clone());
+            let _ = entity_store.save_world_entity(&monster_sheet);
         }
     }
 
-    first_scene.participants.extend(npc_participants);
-    ensure_tactical_scene_hydrated(&mut first_scene, &existing_players);
-
-    campaign.active_scene = Some(first_scene);
-    let _ = campaign.save_active_scene();
-
     let arc_camp = Arc::new(RwLock::new(campaign));
-    state.rooms.write().await.insert(room_code.clone(), arc_camp.clone());
-    state.campaigns.write().await.insert(campaign_id.clone(), arc_camp);
+    state
+        .rooms
+        .write()
+        .await
+        .insert(room_code.clone(), arc_camp.clone());
+    state
+        .campaigns
+        .write()
+        .await
+        .insert(campaign_id.clone(), arc_camp);
 
     let (tx, _) = broadcast::channel(100);
-    state.channels.write().await.insert(room_code.clone(), tx);
+    state
+        .channels
+        .write()
+        .await
+        .insert(room_code.clone(), tx);
 
     println!(
-        ">>> [CAMPAIGN] Campanha criada com sucesso! ID: {}, RoomCode: {}, Grupo: {} heróis, Ato 1: {}",
-        campaign_id, room_code, player_slots.len(), current_act_title
+        ">>> [CAMPAIGN] Campanha criada em modo LOBBY! ID: {}, Sala: #{}, Origem: {}, Estilo: {}, Modo: {}",
+        campaign_id, room_code, origin, effective_style, effective_mode
     );
 
+    // Importante: nunca expor hidden_skeleton quando origin == "premise" (mantém oculto dos jogadores)
     (
         StatusCode::CREATED,
         Json(json!({
-            "status": "created",
+            "status": "lobby",
             "campaign_id": campaign_id,
             "room_code": room_code,
+            "title": effective_title,
+            "origin": origin,
+            "style": effective_style,
+            "mode": effective_mode,
+            "starting_level": effective_starting_level,
+            "world_briefing": world_briefing,
             "player_id": host_id,
             "player_number": 1,
             "player_code": host_code,
             "player_slots": player_slots,
+            "lobby_heroes": initial_lobby_heroes,
             "is_host": true,
             "current_act_number": current_act_number,
             "current_act_title": current_act_title,
-            "message": "Campanha iniciada com grupo completo e esqueleto narrativo oculto no servidor."
+            "message": "Campanha criada no lobby com Briefing do Mundo pronto."
+        })),
+    )
+}
+
+pub async fn select_lobby_heroes(
+    Path(campaign_id): Path<String>,
+    State(state): State<ServerState>,
+    Json(req): Json<SelectLobbyHeroesRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.heroes.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "message": "É necessário selecionar ao menos 1 herói."
+            })),
+        );
+    }
+
+    for h in &req.heroes {
+        if h.name.trim().is_empty() || h.class_name.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "status": "error",
+                    "message": "Cada herói deve possuir 'name' e 'class_name' não vazios."
+                })),
+            );
+        }
+    }
+
+    let camp_arc = match get_or_load_campaign(&state, &campaign_id).await {
+        Some(c) => c,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "status": "error", "message": "Campanha não encontrada" })),
+            )
+        }
+    };
+
+    let mut camp = camp_arc.write().await;
+    let room_code = camp.room_code.clone();
+
+    let (mode, updated_heroes, updated_slots, starting_level) = {
+        let Some(ref mut manifest) = camp.manifest else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "status": "error", "message": "Manifesto da campanha ausente" })),
+            );
+        };
+
+        if manifest.status != "lobby" {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "status": "error",
+                    "message": format!("Seleção de heróis só é permitida no lobby (status atual: '{}').", manifest.status)
+                })),
+            );
+        }
+
+        let mode = manifest
+            .mode
+            .clone()
+            .unwrap_or_else(|| "solo".to_string());
+        let default_owner = req
+            .player_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| manifest.host_player_id.clone());
+
+        let mut next_heroes: Vec<LobbyHeroSelection> = if mode == "solo" {
+            if req.heroes.len() > 6 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "status": "error",
+                        "message": "Limite máximo de 6 heróis no grupo."
+                    })),
+                );
+            }
+            req.heroes
+                .iter()
+                .enumerate()
+                .map(|(idx, h)| {
+                    let hero_id = h
+                        .hero_id
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "hero_{}_{}",
+                                idx + 1,
+                                &uuid::Uuid::new_v4().to_string()[..6]
+                            )
+                        });
+                    LobbyHeroSelection {
+                        hero_id,
+                        owner_player_id: default_owner.clone(),
+                        name: h.name.clone(),
+                        race: h.race.clone(),
+                        class_name: h.class_name.clone(),
+                        avatar_url: h.avatar_url.clone(),
+                        stats: h.stats.clone(),
+                    }
+                })
+                .collect()
+        } else {
+            // Modo grupo: prepara próxima lista sem mutar manifest antes da validação de limite
+            let mut owners_being_updated = std::collections::HashSet::new();
+            for h in &req.heroes {
+                let owner = h
+                    .player_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_owner.clone());
+                owners_being_updated.insert(owner);
+            }
+
+            let mut staged: Vec<LobbyHeroSelection> = manifest
+                .lobby_heroes
+                .iter()
+                .filter(|existing| !owners_being_updated.contains(&existing.owner_player_id))
+                .cloned()
+                .collect();
+
+            let single_hero_per_owner = req.heroes.len() == 1;
+            for (idx, h) in req.heroes.iter().enumerate() {
+                let owner = h
+                    .player_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_owner.clone());
+                let hero_id = h
+                    .hero_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if single_hero_per_owner && !staged.iter().any(|e| e.hero_id == owner) {
+                            owner.clone()
+                        } else {
+                            format!(
+                                "hero_{}_{}",
+                                idx + 1,
+                                &uuid::Uuid::new_v4().to_string()[..6]
+                            )
+                        }
+                    });
+                staged.push(LobbyHeroSelection {
+                    hero_id,
+                    owner_player_id: owner,
+                    name: h.name.clone(),
+                    race: h.race.clone(),
+                    class_name: h.class_name.clone(),
+                    avatar_url: h.avatar_url.clone(),
+                    stats: h.stats.clone(),
+                });
+            }
+
+            if staged.len() > 6 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "status": "error",
+                        "message": "Limite máximo de 6 heróis na sala atingido."
+                    })),
+                );
+            }
+            staged
+        };
+
+        manifest.lobby_heroes = std::mem::take(&mut next_heroes);
+
+        // Sincroniza player_slots e player_ids preservando player_code existente por hero_id ou owner_player_id
+        let existing_codes: std::collections::HashMap<String, String> = manifest
+            .player_slots
+            .iter()
+            .map(|s| (s.player_id.clone(), s.player_code.clone()))
+            .collect();
+
+        let mut new_slots = Vec::new();
+        let mut new_ids = Vec::new();
+        for (idx, hero) in manifest.lobby_heroes.iter().enumerate() {
+            let p_code = existing_codes
+                .get(&hero.hero_id)
+                .or_else(|| existing_codes.get(&hero.owner_player_id))
+                .cloned()
+                .unwrap_or_else(generate_4letter_player_code);
+            new_slots.push(PlayerSlot {
+                player_number: idx + 1,
+                player_id: hero.hero_id.clone(),
+                player_name: hero.name.clone(),
+                class_name: hero.class_name.clone(),
+                player_code: p_code,
+                is_host: hero.owner_player_id == manifest.host_player_id && idx == 0,
+            });
+            new_ids.push(hero.hero_id.clone());
+        }
+        manifest.player_slots = new_slots.clone();
+        manifest.player_ids = new_ids;
+
+        let starting_level = manifest.starting_level;
+        (mode, manifest.lobby_heroes.clone(), new_slots, starting_level)
+    };
+
+    let _ = camp.save_manifest();
+
+    // Persiste fichas dos heróis selecionados no EntityStore
+    if let Ok(store) = camp.get_entity_store() {
+        let _ = store.clear_player_entities();
+        for (idx, hero) in updated_heroes.iter().enumerate() {
+            let hero_speed = hero
+                .stats
+                .get("speed")
+                .or_else(|| hero.stats.get("speed_ft"))
+                .and_then(|v| v.as_u64())
+                .filter(|&v| v >= 5 && v <= 120)
+                .unwrap_or_else(|| resolve_racial_speed_ft(&hero.race) as u64);
+            let hero_level = hero
+                .stats
+                .get("level")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as u8).clamp(1, 20))
+                .unwrap_or(starting_level.clamp(1, 20));
+            let hero_subclass = hero
+                .stats
+                .get("subclass")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut payload = json!({
+                "name": hero.name,
+                "race": hero.race,
+                "className": hero.class_name,
+                "level": hero_level,
+                "subclass": hero_subclass,
+                "vitals": {
+                    "hpMax": hero.stats.get("hp").or_else(|| hero.stats.get("max_hp")).and_then(|v| v.as_i64()).unwrap_or(24),
+                    "hpCurrent": hero.stats.get("hp").or_else(|| hero.stats.get("max_hp")).and_then(|v| v.as_i64()).unwrap_or(24),
+                    "armorClass": hero.stats.get("ac").or_else(|| hero.stats.get("armor_class")).and_then(|v| v.as_i64()).unwrap_or(14),
+                    "speed": hero_speed,
+                },
+                "abilities": {
+                    "strength": hero.stats.get("str").or_else(|| hero.stats.get("STR")).or_else(|| hero.stats.get("strength")).and_then(|v| v.as_i64()).unwrap_or(12),
+                    "dexterity": hero.stats.get("dex").or_else(|| hero.stats.get("DEX")).or_else(|| hero.stats.get("dexterity")).and_then(|v| v.as_i64()).unwrap_or(12),
+                    "constitution": hero.stats.get("con").or_else(|| hero.stats.get("CON")).or_else(|| hero.stats.get("constitution")).and_then(|v| v.as_i64()).unwrap_or(12),
+                    "intelligence": hero.stats.get("int").or_else(|| hero.stats.get("INT")).or_else(|| hero.stats.get("intelligence")).and_then(|v| v.as_i64()).unwrap_or(10),
+                    "wisdom": hero.stats.get("wis").or_else(|| hero.stats.get("WIS")).or_else(|| hero.stats.get("wisdom")).and_then(|v| v.as_i64()).unwrap_or(10),
+                    "charisma": hero.stats.get("cha").or_else(|| hero.stats.get("CHA")).or_else(|| hero.stats.get("charisma")).and_then(|v| v.as_i64()).unwrap_or(10),
+                }
+            });
+            if let Some(slots) = hero.stats.get("spellSlots") {
+                payload["spellSlots"] = slots.clone();
+            }
+            if let Some(skills) = hero.stats.get("skillProficiencies") {
+                payload["skillProficiencies"] = skills.clone();
+            }
+            if let Some(saves) = hero.stats.get("savingThrowProficiencies") {
+                payload["savingThrowProficiencies"] = saves.clone();
+            }
+            let mut sheet = build_player_entity_from_sheet(&hero.hero_id, idx + 1, &payload);
+            if let Some(ref url) = hero.avatar_url {
+                sheet
+                    .custom_flags
+                    .insert("avatar_url".to_string(), json!(url));
+            }
+            sheet
+                .custom_flags
+                .insert("owner_player_id".to_string(), json!(hero.owner_player_id));
+            sheet
+                .custom_flags
+                .insert("race".to_string(), json!(hero.race));
+            if let Some(features) = hero.stats.get("features") {
+                sheet
+                    .custom_flags
+                    .insert("features".to_string(), features.clone());
+            }
+            if let Some(spells) = hero.stats.get("spells") {
+                sheet
+                    .custom_flags
+                    .insert("spells".to_string(), spells.clone());
+            }
+            if let Some(fs) = hero.stats.get("fightingStyle") {
+                sheet
+                    .custom_flags
+                    .insert("fighting_style".to_string(), fs.clone());
+            }
+            let _ = store.save_player_entity(&sheet);
+        }
+    }
+
+    let channels = state.channels.read().await;
+    if let Some(tx) = channels.get(&room_code) {
+        let _ = tx.send(
+            json!({
+                "type": "LOBBY_UPDATED",
+                "campaign_id": campaign_id,
+                "room_code": room_code,
+                "mode": mode,
+                "lobby_heroes": updated_heroes,
+                "player_slots": updated_slots,
+            })
+            .to_string(),
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "campaign_id": campaign_id,
+            "room_code": room_code,
+            "mode": mode,
+            "lobby_heroes": updated_heroes,
+            "player_slots": updated_slots
+        })),
+    )
+}
+
+pub async fn send_lobby_chat(
+    Path(campaign_id): Path<String>,
+    State(state): State<ServerState>,
+    Json(req): Json<LobbyChatRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.text.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "message": "Mensagem de chat não pode ser vazia." })),
+        );
+    }
+
+    let camp_arc = match get_or_load_campaign(&state, &campaign_id).await {
+        Some(c) => c,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "status": "error", "message": "Campanha não encontrada" })),
+            )
+        }
+    };
+    let room_code = camp_arc.read().await.room_code.clone();
+
+    let chat_msg = json!({
+        "type": "LOBBY_CHAT",
+        "campaign_id": campaign_id,
+        "room_code": room_code,
+        "sender_id": req.sender_id,
+        "sender_name": req.sender_name,
+        "text": req.text,
+        "timestamp": chrono::Utc::now().to_rfc3339()
+    });
+
+    let channels = state.channels.read().await;
+    if let Some(tx) = channels.get(&room_code) {
+        let _ = tx.send(chat_msg.to_string());
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "sent", "event": "LOBBY_CHAT" })),
+    )
+}
+
+pub async fn start_first_scene(
+    Path(campaign_id): Path<String>,
+    State(state): State<ServerState>,
+    req_opt: Option<Json<StartFirstSceneRequest>>,
+) -> (StatusCode, Json<Value>) {
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+
+    let camp_arc = match get_or_load_campaign(&state, &campaign_id).await {
+        Some(c) => c,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "status": "error", "message": "Campanha não encontrada" })),
+            )
+        }
+    };
+
+    let turn_lock = get_turn_lock(&state, &campaign_id).await;
+    let _turn_guard = turn_lock.lock().await;
+
+    let (
+        mut camp_snapshot,
+        room_code,
+        premise,
+        literary_style,
+        style,
+        title,
+        current_act_number,
+        current_act_title,
+        current_act_synopsis,
+        effective_monsters,
+        homebrew_bosses,
+        lobby_heroes,
+        player_ids,
+    ) = {
+        let camp = camp_arc.read().await;
+        if let Err((status, err_json)) = validate_host_or_solo_permission(
+            camp.manifest.as_ref(),
+            req.player_id.as_deref(),
+            req.player_code.as_deref(),
+        ) {
+            return (status, Json(err_json));
+        }
+
+        let room_code = camp.room_code.clone();
+        let Some(ref manifest) = camp.manifest else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "status": "error", "message": "Manifesto da campanha ausente" })),
+            );
+        };
+
+        if manifest.status != "lobby" {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "status": "error",
+                    "message": format!("A campanha já foi iniciada ou encerrada (status: '{}').", manifest.status)
+                })),
+            );
+        }
+
+        if manifest.lobby_heroes.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "status": "error",
+                    "message": "Selecione ao menos 1 herói no lobby antes de iniciar a primeira cena."
+                })),
+            );
+        }
+
+        let act = manifest.hidden_skeleton.current_act();
+        (
+            camp.clone(),
+            room_code,
+            manifest.premise.clone(),
+            manifest.literary_style.clone(),
+            manifest
+                .style
+                .clone()
+                .unwrap_or_else(|| "balanced".to_string()),
+            manifest
+                .title
+                .clone()
+                .unwrap_or_else(|| "A Jornada".to_string()),
+            act.map(|a| a.act_number).unwrap_or(1),
+            act.map(|a| a.title.clone())
+                .unwrap_or_else(|| "Ato I: O Despertar".to_string()),
+            act.map(|a| a.synopsis.clone())
+                .unwrap_or_else(|| manifest.premise.clone()),
+            manifest.custom_monsters.clone(),
+            manifest.hidden_skeleton.homebrew_bosses.clone(),
+            manifest.lobby_heroes.clone(),
+            manifest.player_ids.clone(),
+        )
+    };
+
+    let localize_class_pt = |c: &str| -> String {
+        match c.trim().to_lowercase().as_str() {
+            "warlock" => "Bruxo",
+            "fighter" => "Guerreiro",
+            "wizard" => "Mago",
+            "rogue" => "Ladino",
+            "cleric" => "Clérigo",
+            "barbarian" => "Bárbaro",
+            "paladin" => "Paladino",
+            "ranger" => "Patrulheiro",
+            "bard" => "Bardo",
+            "druid" => "Druida",
+            "monk" => "Monge",
+            "sorcerer" => "Feiticeiro",
+            _ => c.trim(),
+        }
+        .to_string()
+    };
+
+    let party_names = lobby_heroes
+        .iter()
+        .map(|h| format!("{} ({} {})", h.name, h.race, localize_class_pt(&h.class_name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let style_directive = match style.as_str() {
+        "roleplay" => "FOCO ROLEPLAY: Priorize diálogo, intriga social, pistas investigativas e tensão diplomática antes de qualquer combate.",
+        "combat" => "FOCO COMBATE: Insira os heróis diretamente em um confronto tático imediato com inimigos hostis posicionados no mapa.",
+        _ => "FOCO EQUILIBRADO: Combine apresentação atmosférica do conflito, NPCs interativos e ameaça tática iminente.",
+    };
+
+    let voice_instruction = crate::llm::build_literary_voice_directive(&literary_style);
+
+    let prologue_system_prompt = format!(
+        "Você é um romancista e Mestre de RPG D&D 5e escrevendo o prólogo de abertura de uma campanha. \
+Escreva 100% em Português do Brasil (pt-BR), NUNCA misturando palavras em inglês (ex: use 'bruxo' e não 'warlock'). \
+{} \
+{}",
+        voice_instruction, style_directive
+    );
+
+    let dense_prologue = if state.skeleton_agent.has_llm() {
+        let prompt = format!(
+            "Campanha: {}\nPremissa: {}\nEstilo: {} ({})\nHeróis escolhidos: {}\nAto 1: {} — {}\nEscreva o prólogo de abertura inserindo estes heróis no mundo e no conflito.",
+            title, premise, literary_style, style_directive, party_names, current_act_title, current_act_synopsis
+        );
+        crate::llm::generate_text_resilient(
+            &state.skeleton_agent.gemini,
+            state.skeleton_agent.deepseek.as_ref(),
+            &prompt,
+            &prologue_system_prompt,
+        )
+        .await
+        .unwrap_or_else(|_| {
+            format!(
+                "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' ({}): {}.",
+                title, party_names, current_act_title, premise, current_act_synopsis
+            )
+        })
+    } else {
+        format!(
+            "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' para enfrentar o conflito que ameaça o reino: {}.",
+            title, party_names, current_act_title, premise
+        )
+    };
+
+    camp_snapshot.world_prologue = Some(dense_prologue.clone());
+    if let Some(ref mut m) = camp_snapshot.manifest {
+        m.world_prologue = Some(dense_prologue.clone());
+    }
+
+    if let Ok(mut chronicle) = camp_snapshot.get_chronicle_book() {
+        let mut initial_entry = ChronicleEntry::new(
+            current_act_number,
+            &format!("Prólogo — Ato {}: {}", current_act_number, current_act_title),
+            ChronicleEntryType::LiteraryChapter,
+            &dense_prologue,
+            Vec::new(),
+            player_ids,
+        );
+        let _ = chronicle.append_entry(&mut initial_entry);
+    }
+
+    let first_scene = if state.environment_agent.has_llm() {
+        generate_and_hydrate_act_scene(
+            &state,
+            &mut camp_snapshot,
+            req.title.clone(),
+            req.location.clone(),
+            Vec::new(),
+        )
+        .await
+    } else {
+        let existing_players = camp_snapshot
+            .get_entity_store()
+            .and_then(|s| s.list_player_entities())
+            .unwrap_or_default();
+
+        let mut initial_participants = Vec::new();
+        for (i, hero) in lobby_heroes.iter().enumerate() {
+            initial_participants.push(build_player_participant(
+                &hero.hero_id,
+                &hero.name,
+                &hero.class_name,
+                i,
+                &existing_players,
+            ));
+        }
+
+        let scene_title = req.title.clone().unwrap_or_else(|| match style.as_str() {
+            "roleplay" => format!("Audiência Sob Suspeita — {}", title),
+            "combat" => format!("Vanguarda Sob Fogo — {}", title),
+            _ => format!("O Primeiro Limiar — {}", title),
+        });
+        let scene_location = req.location.clone().unwrap_or_else(|| match style.as_str() {
+            "roleplay" => "Salão dos Sussurros".to_string(),
+            "combat" => "Ponte de Ferro da Fronteira".to_string(),
+            _ => "Encruzilhada das Cinzas".to_string(),
+        });
+        let objectives = match style.as_str() {
+            "roleplay" => vec![
+                SceneObjective {
+                    id: "obj_rp_1".to_string(),
+                    description: "Interrogar os representantes locais e descobrir quem oculta a verdade.".to_string(),
+                    completed: false,
+                    completion_trigger: None,
+                },
+                SceneObjective {
+                    id: "obj_rp_2".to_string(),
+                    description: "Forjar uma aliança antes que o conselho se dissolva.".to_string(),
+                    completed: false,
+                    completion_trigger: None,
+                },
+            ],
+            "combat" => vec![
+                SceneObjective {
+                    id: "obj_cmb_1".to_string(),
+                    description: "Derrotar os batedores hostis que bloqueiam o avanço do grupo.".to_string(),
+                    completed: false,
+                    completion_trigger: None,
+                },
+                SceneObjective {
+                    id: "obj_cmb_2".to_string(),
+                    description: "Garantir a posição estratégica na linha de frente.".to_string(),
+                    completed: false,
+                    completion_trigger: None,
+                },
+            ],
+            _ => vec![
+                SceneObjective {
+                    id: "obj_bal_1".to_string(),
+                    description: "Investigar o foco do conflito e proteger os aliados presentes.".to_string(),
+                    completed: false,
+                    completion_trigger: None,
+                },
+                SceneObjective {
+                    id: "obj_bal_2".to_string(),
+                    description: "Neutralizar a ameaça imediata ou negociar uma saída.".to_string(),
+                    completed: false,
+                    completion_trigger: None,
+                },
+            ],
+        };
+        let mut s = LivingScene::new(
+            &campaign_id,
+            &scene_title,
+            &scene_location,
+            current_act_number,
+            objectives,
+            initial_participants,
+        );
+        if style == "roleplay" {
+            s.in_combat = false;
+        }
+        s.active_npcs = match style.as_str() {
+            "roleplay" => vec!["Emissário da Corte".to_string(), "Informante Encapuzado".to_string()],
+            "combat" => vec!["Sentinela Hostil".to_string(), "Capitão Invasor".to_string()],
+            _ => vec!["Batedor da Fronteira".to_string(), "Mercenário Sombrio".to_string()],
+        };
+        s.opening_narration = Some(match style.as_str() {
+            "roleplay" => format!(
+                "{} adentram o {} sob olhares atentos. Conversas cessam subitamente enquanto segredos e alianças aguardam a primeira palavra.",
+                party_names, scene_location
+            ),
+            "combat" => format!(
+                "{} avançam sobre {} quando o aço ecoa à frente! Inimigos posicionados preparam o primeiro ataque.",
+                party_names, scene_location
+            ),
+            _ => format!(
+                "{} chegam a {} diante dos sinais claros do conflito. Aliados incertos e perigos ocultos aguardam o próximo passo.",
+                party_names, scene_location
+            ),
+        });
+
+        let world_entities = camp_snapshot
+            .get_entity_store()
+            .and_then(|st| st.list_world_entities())
+            .unwrap_or_default();
+
+        let scene_tag: String = s
+            .scene_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        let npc_participants = expand_and_build_npc_participants_with_options(
+            &s.active_npcs,
+            current_act_number,
+            &effective_monsters,
+            &homebrew_bosses,
+            &world_entities,
+            Some(style.as_str()),
+            Some(scene_tag.as_str()),
+        );
+        s.participants.extend(npc_participants);
+        ensure_tactical_scene_hydrated_with_context(
+            &mut s,
+            &existing_players,
+            Some(style.as_str()),
+            &effective_monsters,
+            &homebrew_bosses,
+        );
+        camp_snapshot.active_scene = Some(s);
+        hydrate_campaign_active_scene(&mut camp_snapshot);
+        camp_snapshot.active_scene.clone().unwrap()
+    };
+
+    let committed_scene = {
+        let mut camp = camp_arc.write().await;
+        camp.world_prologue = Some(dense_prologue.clone());
+        if let Some(ref mut m) = camp.manifest {
+            m.world_prologue = Some(dense_prologue.clone());
+            m.status = "active".to_string();
+        }
+        camp.active_scene = Some(first_scene.clone());
+        hydrate_campaign_active_scene(&mut camp);
+        let committed = camp.active_scene.clone().unwrap();
+        let _ = camp.save_manifest();
+        let _ = camp.save_active_scene();
+        committed
+    };
+
+    let channels = state.channels.read().await;
+    if let Some(tx) = channels.get(&room_code) {
+        let _ = tx.send(
+            json!({
+                "type": "SCENE_STARTED",
+                "campaign_id": campaign_id,
+                "room_code": room_code,
+                "style": style,
+                "scene": committed_scene,
+            })
+            .to_string(),
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "active",
+            "campaign_id": campaign_id,
+            "room_code": room_code,
+            "style": style,
+            "world_prologue": dense_prologue,
+            "scene": committed_scene
+        })),
+    )
+}
+
+pub async fn conclude_campaign(
+    Path(campaign_id): Path<String>,
+    State(state): State<ServerState>,
+    req_opt: Option<Json<ConcludeCampaignRequest>>,
+) -> (StatusCode, Json<Value>) {
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+
+    let camp_arc = match get_or_load_campaign(&state, &campaign_id).await {
+        Some(c) => c,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "status": "error", "message": "Campanha não encontrada" })),
+            )
+        }
+    };
+
+    let turn_lock = get_turn_lock(&state, &campaign_id).await;
+    let _turn_guard = turn_lock.lock().await;
+
+    let (room_code, title, premise, skeleton_summary, player_ids, chronicle_entries, chronicle_digest) = {
+        let camp = camp_arc.read().await;
+        if let Err((status, err_json)) = validate_host_or_solo_permission(
+            camp.manifest.as_ref(),
+            req.player_id.as_deref(),
+            req.player_code.as_deref(),
+        ) {
+            return (status, Json(err_json));
+        }
+
+        let room_code = camp.room_code.clone();
+        let Some(ref manifest) = camp.manifest else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "status": "error", "message": "Manifesto da campanha ausente" })),
+            );
+        };
+
+        if manifest.status == "concluded" {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "status": "error",
+                    "message": "Esta campanha já foi concluída."
+                })),
+            );
+        }
+
+        let acts_summary = manifest
+            .hidden_skeleton
+            .expected_acts
+            .iter()
+            .map(|a| format!("Ato {}: {} ({})", a.act_number, a.title, if a.completed { "concluído" } else { "em aberto" }))
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        let entries = camp
+            .get_chronicle_book()
+            .and_then(|b| b.get_all_entries())
+            .unwrap_or_default();
+        let digest = entries
+            .iter()
+            .map(|e| format!("- {}: {}", e.scene_title, e.narrative_prose.chars().take(180).collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        (
+            room_code,
+            manifest
+                .title
+                .clone()
+                .unwrap_or_else(|| "Crônica".to_string()),
+            manifest.premise.clone(),
+            acts_summary,
+            manifest.player_ids.clone(),
+            entries,
+            digest,
+        )
+    };
+
+    let notes_text = req.final_notes.unwrap_or_default();
+    let has_any_llm = state.skeleton_agent.has_llm()
+        || crate::llm::is_configured_api_key(&state.orchestrator.deepseek.api_key);
+    let epilogue = if has_any_llm {
+        let context = format!(
+            "Campanha: {}\nPremissa: {}\nAtos do Esqueleto: {}\nCrônica:\n{}\nNotas finais: {}",
+            title, premise, skeleton_summary, chronicle_digest, notes_text
+        );
+        state
+            .orchestrator
+            .generate_refined_narrative(
+                &context,
+                "Escreva o epílogo definitivo e emocionante desta campanha de RPG D&D 5e.",
+            )
+            .await
+            .unwrap_or_else(|_| {
+                format!(
+                    "Epílogo de '{}': Após atravessarem os desafios de {} ({}), os feitos registrados na crônica ecoam pelas eras. {}",
+                    title, premise, skeleton_summary, notes_text
+                )
+            })
+    } else {
+        format!(
+            "Epílogo de '{}': Após atravessarem os desafios de {} ({}), os feitos registrados ao longo de {} capítulo(s) na crônica selam o destino do reino. {}",
+            title,
+            premise,
+            skeleton_summary,
+            chronicle_entries.len(),
+            notes_text
+        )
+    };
+
+    let total_entries = {
+        let mut camp = camp_arc.write().await;
+        let mut count = chronicle_entries.len();
+        if let Ok(mut chronicle) = camp.get_chronicle_book() {
+            let mut epilogue_entry = ChronicleEntry::new(
+                999,
+                "Epílogo — O Desfecho da Jornada",
+                ChronicleEntryType::LiteraryChapter,
+                &epilogue,
+                Vec::new(),
+                player_ids,
+            );
+            if chronicle.append_entry(&mut epilogue_entry).is_ok() {
+                count += 1;
+            }
+        }
+
+        if let Some(ref mut manifest) = camp.manifest {
+            manifest.status = "concluded".to_string();
+            manifest.epilogue = Some(epilogue.clone());
+        }
+        camp.active_scene = None;
+        let _ = camp.save_manifest();
+        let _ = camp.save_active_scene();
+        count
+    };
+
+    let channels = state.channels.read().await;
+    if let Some(tx) = channels.get(&room_code) {
+        let _ = tx.send(
+            json!({
+                "type": "CAMPAIGN_CONCLUDED",
+                "campaign_id": campaign_id,
+                "room_code": room_code,
+                "epilogue": epilogue,
+            })
+            .to_string(),
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "concluded",
+            "campaign_id": campaign_id,
+            "room_code": room_code,
+            "epilogue": epilogue,
+            "chronicle_entries_count": total_entries
         })),
     )
 }
@@ -998,17 +2734,78 @@ pub async fn get_campaign_state(
         .and_then(|s| s.list_player_entities())
         .unwrap_or_default();
 
+    let status_str = manifest
+        .map(|m| m.status.as_str())
+        .unwrap_or("lobby");
+    let total_acts = manifest
+        .map(|m| m.hidden_skeleton.expected_acts.len())
+        .unwrap_or(0);
+    let completed_acts_count = manifest
+        .map(|m| m.hidden_skeleton.completed_acts_count())
+        .unwrap_or(0);
+    let all_acts_completed = manifest
+        .map(|m| m.hidden_skeleton.all_acts_completed())
+        .unwrap_or(false);
+    let progress_pct = manifest
+        .map(|m| m.hidden_skeleton.progress_pct(status_str))
+        .unwrap_or(0);
+    let awaiting_next_scene = status_str == "active" && camp.active_scene.is_none();
+
+    let last_chronicle_chapter = if awaiting_next_scene {
+        camp.get_chronicle_book()
+            .ok()
+            .and_then(|book| book.get_all_entries().ok())
+            .and_then(|entries| {
+                entries
+                    .into_iter()
+                    .rev()
+                    .find(|e| {
+                        matches!(
+                            e.entry_type,
+                            ChronicleEntryType::LiteraryChapter
+                                | ChronicleEntryType::LivingSceneSummary
+                        )
+                    })
+                    .map(|e| {
+                        json!({
+                            "event_id": e.event_id,
+                            "chapter": e.chapter,
+                            "scene_title": e.scene_title,
+                            "narrative_prose": e.narrative_prose,
+                        })
+                    })
+            })
+    } else {
+        None
+    };
+
     (
         StatusCode::OK,
         Json(json!({
             "campaign_id": camp.campaign_id,
             "room_code": camp.room_code,
+            "title": manifest.and_then(|m| m.title.clone()).unwrap_or_else(|| "Crônica sem Título".to_string()),
+            "origin": manifest.and_then(|m| m.origin.clone()).unwrap_or_else(|| "premise".to_string()),
+            "style": manifest.and_then(|m| m.style.clone()).unwrap_or_else(|| "balanced".to_string()),
+            "mode": manifest.and_then(|m| m.mode.clone()).unwrap_or_else(|| "solo".to_string()),
+            "starting_level": manifest.map(|m| m.starting_level).unwrap_or(1),
+            "subclass_overrides": manifest.map(|m| crate::llm::campaign_presets::CampaignPresets::get_subclass_overrides(&m.premise.to_lowercase())).unwrap_or_default(),
+            "status": status_str,
+            "world_briefing": manifest.and_then(|m| m.world_briefing.clone()),
+            "lobby_heroes": manifest.map(|m| m.lobby_heroes.clone()).unwrap_or_default(),
+            "epilogue": manifest.and_then(|m| m.epilogue.clone()),
             "premise": manifest.map(|m| m.premise.clone()).unwrap_or_default(),
             "literary_style": manifest.map(|m| m.literary_style.clone()).unwrap_or_default(),
             "host_player_id": manifest.map(|m| m.host_player_id.clone()).unwrap_or_default(),
             "player_ids": manifest.map(|m| m.player_ids.clone()).unwrap_or_default(),
             "current_act_number": act_number,
             "current_act_title": current_act_title,
+            "total_acts": total_acts,
+            "completed_acts_count": completed_acts_count,
+            "all_acts_completed": all_acts_completed,
+            "progress_pct": progress_pct,
+            "awaiting_next_scene": awaiting_next_scene,
+            "last_chronicle_chapter": last_chronicle_chapter,
             "world_prologue": world_prologue,
             "active_scene": camp.active_scene,
             "player_entities": player_entities,
@@ -1095,7 +2892,20 @@ pub async fn sync_campaign_party(
     for (idx, hero) in req.party.iter().enumerate() {
         let player_num = idx + 1;
         let hero_name = hero["name"].as_str().unwrap_or("Aventureiro").to_string();
-        let hero_class = hero["className"].as_str().unwrap_or("Fighter").to_string();
+        let hero_class = hero["class"]
+            .as_str()
+            .or_else(|| hero["className"].as_str())
+            .or_else(|| hero["class_name"].as_str())
+            .or_else(|| hero["character_class"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                existing_slots
+                    .get(idx)
+                    .map(|s| s.class_name.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("Fighter")
+            .to_string();
 
         let (player_id, player_code, is_host) = if let Some(existing) = existing_slots.get(idx) {
             (
@@ -1160,7 +2970,7 @@ pub async fn sync_campaign_party(
                     built.initiative = built.initiative_roll + built.initiative_modifier;
                 }
                 if let Some((px, py)) = prev.position {
-                    if px >= 5 && py >= 4 {
+                    if px >= 5.0 && py >= 4.0 {
                         built.position = Some((px, py));
                     }
                 }
@@ -1259,7 +3069,16 @@ pub async fn delete_saved_campaign(
     )
 }
 
-pub async fn list_saved_campaigns(State(_state): State<ServerState>) -> (StatusCode, Json<Value>) {
+pub async fn list_saved_campaigns(
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+) -> (StatusCode, Json<Value>) {
+    let auth_user_opt = if let Some(token) = extract_bearer_token(&headers) {
+        state.user_store.get_user_by_token(&token).await
+    } else {
+        None
+    };
+
     let dir = "data/campaigns";
     let _ = std::fs::create_dir_all(dir);
 
@@ -1271,15 +3090,87 @@ pub async fn list_saved_campaigns(State(_state): State<ServerState>) -> (StatusC
                 let manifest_path = format!("{}/{}/manifest.json", dir, camp_id);
                 if let Ok(content) = std::fs::read_to_string(&manifest_path) {
                     if let Ok(manifest) = serde_json::from_str::<CampaignManifest>(&content) {
+                        let visible_to_caller = match auth_user_opt.as_ref() {
+                            Some(user) => {
+                                manifest.owner_user_id.as_deref() == Some(user.id.as_str())
+                                    || manifest.member_user_ids.iter().any(|id| id == &user.id)
+                            }
+                            None => manifest.owner_user_id.is_none(),
+                        };
+                        if !visible_to_caller {
+                            continue;
+                        }
+
                         let active_scene_path = format!("{}/{}/active_scene.json", dir, camp_id);
                         let has_active_scene = std::path::Path::new(&active_scene_path).exists();
+                        let progress_pct = manifest.hidden_skeleton.progress_pct(&manifest.status);
+                        let act_number = manifest
+                            .hidden_skeleton
+                            .current_act()
+                            .map(|a| a.act_number)
+                            .unwrap_or(1);
+                        let act_title = manifest
+                            .hidden_skeleton
+                            .current_act()
+                            .map(|a| a.title.clone())
+                            .unwrap_or_else(|| "Ato I".to_string());
+                        let title = manifest
+                            .title
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                manifest
+                                    .premise
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("Crônica sem Título")
+                                    .chars()
+                                    .take(60)
+                                    .collect()
+                            });
+                        let style = manifest
+                            .style
+                            .clone()
+                            .unwrap_or_else(|| "balanced".to_string());
+                        let mode = manifest
+                            .mode
+                            .clone()
+                            .unwrap_or_else(|| {
+                                if manifest.player_ids.len() > 1 {
+                                    "group".to_string()
+                                } else {
+                                    "solo".to_string()
+                                }
+                            });
+                        let briefing = manifest.world_briefing.clone().unwrap_or_else(|| {
+                            build_world_briefing(
+                                &title,
+                                &manifest.premise,
+                                &manifest.literary_style,
+                                &style,
+                                None,
+                            )
+                        });
+
                         list.push(json!({
+                            "id": manifest.campaign_id,
                             "campaign_id": manifest.campaign_id,
+                            "title": title,
+                            "style": style,
+                            "mode": mode,
+                            "status": manifest.status,
                             "room_code": manifest.room_code,
+                            "world_briefing": briefing,
+                            "progress_pct": progress_pct,
+                            "current_act": {
+                                "act_number": act_number,
+                                "title": act_title,
+                            },
                             "premise": manifest.premise,
                             "literary_style": manifest.literary_style,
-                            "current_act_number": manifest.hidden_skeleton.current_act().map(|a| a.act_number).unwrap_or(1),
-                            "current_act_title": manifest.hidden_skeleton.current_act().map(|a| a.title.clone()).unwrap_or_else(|| "Ato I".to_string()),
+                            "current_act_number": act_number,
+                            "current_act_title": act_title,
+                            "owner_user_id": manifest.owner_user_id,
                             "player_ids": manifest.player_ids,
                             "created_at": manifest.created_at,
                             "has_active_scene": has_active_scene
@@ -1550,4 +3441,861 @@ pub async fn get_campaign_audit(
             "player_entities": player_entities,
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::UserStore;
+    use crate::llm::{EnvironmentAgent, NarrativeOrchestrator, SkeletonAgent};
+    use std::collections::HashMap;
+
+    fn test_server_state() -> ServerState {
+        ServerState {
+            rooms: Arc::new(RwLock::new(HashMap::new())),
+            campaigns: Arc::new(RwLock::new(HashMap::new())),
+            channels: Arc::new(RwLock::new(HashMap::new())),
+            turn_locks: Arc::new(RwLock::new(HashMap::new())),
+            skeleton_agent: Arc::new(SkeletonAgent::new(String::new())),
+            environment_agent: Arc::new(EnvironmentAgent::new(String::new())),
+            orchestrator: Arc::new(NarrativeOrchestrator::new(String::new(), String::new())),
+            user_store: Arc::new(UserStore::new("data/users_test")),
+            db: None,
+        }
+    }
+
+    fn cleanup_campaign(campaign_id: &str) {
+        let _ = std::fs::remove_dir_all(format!("data/campaigns/{}", campaign_id));
+    }
+
+    fn base_create_req() -> CreateCampaignRequest {
+        CreateCampaignRequest {
+            premise: String::new(),
+            literary_style: String::new(),
+            host_player_name: String::new(),
+            host_class: String::new(),
+            custom_monsters: vec![],
+            ai_creative_freedom: "balanced".to_string(),
+            story_focus: "d20".to_string(),
+            dramatic_focus_slider: None,
+            party: None,
+            title: None,
+            origin: None,
+            style: None,
+            mode: None,
+            ready_made_id: None,
+            manual_skeleton: None,
+            starting_level: None,
+            protagonist_name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ready_made_catalog_styles_and_published_premises() {
+        let _ = std::fs::create_dir_all("data/premises");
+        let pub_id = format!("test_pub_{}", uuid::Uuid::new_v4());
+        let unpub_id = format!("test_unpub_{}", uuid::Uuid::new_v4());
+        let pub_path = format!("data/premises/{}.json", pub_id);
+        let unpub_path = format!("data/premises/{}.json", unpub_id);
+
+        std::fs::write(
+            &pub_path,
+            json!({
+                "id": pub_id,
+                "title": "Aventura Publicada Teste",
+                "premise": "Uma torre antiga surge no horizonte.",
+                "literary_style": "Fantasia Clássica",
+                "style": "balanced",
+                "published": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &unpub_path,
+            json!({
+                "id": unpub_id,
+                "title": "Rascunho Privado",
+                "premise": "Não deve aparecer na vitrine.",
+                "published": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (status, Json(body)) = list_ready_made_campaigns().await;
+        let _ = std::fs::remove_file(&pub_path);
+        let _ = std::fs::remove_file(&unpub_path);
+
+        assert_eq!(status, StatusCode::OK);
+        let list = body["campaigns"].as_array().unwrap();
+        assert!(list.iter().any(|c| c["style"] == "roleplay"));
+        assert!(list.iter().any(|c| c["style"] == "balanced"));
+        assert!(list.iter().any(|c| c["style"] == "combat"));
+        assert!(list.iter().any(|c| c["id"] == pub_id));
+        assert!(!list.iter().any(|c| c["id"] == unpub_id));
+    }
+
+    #[tokio::test]
+    async fn test_create_campaign_premise_lobby_and_skeleton_hidden() {
+        let state = test_server_state();
+        let mut req = base_create_req();
+        req.title = Some("Sombras em Valen".to_string());
+        req.origin = Some("premise".to_string());
+        req.style = Some("roleplay".to_string());
+        req.mode = Some("solo".to_string());
+        req.premise = "O conselho da cidade desapareceu durante o eclipse.".to_string();
+        req.literary_style = "Fantasia Sombria".to_string();
+
+        let (status, Json(created)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req)).await;
+
+        assert_eq!(status, StatusCode::CREATED);
+        let cid = created["campaign_id"].as_str().unwrap().to_string();
+
+        assert_eq!(created["status"], "lobby");
+        assert_eq!(created["origin"], "premise");
+        assert_eq!(created["style"], "roleplay");
+        assert_eq!(created["mode"], "solo");
+        assert!(created.get("hidden_skeleton").is_none());
+        assert!(created.get("skeleton").is_none());
+        assert!(created["world_briefing"]["public_premise"].as_str().is_some());
+        assert!(created["world_briefing"]["world_setting"].as_str().is_some());
+        assert!(!created["world_briefing"]["active_conflicts"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let (state_status, Json(state_body)) =
+            get_campaign_state(Path(cid.clone()), State(state.clone())).await;
+        assert_eq!(state_status, StatusCode::OK);
+        assert_eq!(state_body["status"], "lobby");
+        assert!(state_body.get("hidden_skeleton").is_none());
+
+        let (list_status, Json(list_body)) =
+            list_saved_campaigns(HeaderMap::new(), State(state)).await;
+        assert_eq!(list_status, StatusCode::OK);
+        let item = list_body["campaigns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == cid)
+            .expect("Campanha deve aparecer em GET /api/campaigns");
+        assert_eq!(item["title"], "Sombras em Valen");
+        assert_eq!(item["style"], "roleplay");
+        assert_eq!(item["mode"], "solo");
+        assert_eq!(item["status"], "lobby");
+        assert!(item["progress_pct"].is_number());
+        assert!(item["current_act"]["act_number"].is_number());
+        assert!(item.get("hidden_skeleton").is_none());
+
+        cleanup_campaign(&cid);
+    }
+
+    #[tokio::test]
+    async fn test_create_campaign_manual_skeleton_validation() {
+        let state = test_server_state();
+
+        let mut bad_req = base_create_req();
+        bad_req.origin = Some("skeleton".to_string());
+        bad_req.premise = "Teste".to_string();
+        let (bad_status, _) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(bad_req)).await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+        let mut ok_req = base_create_req();
+        ok_req.title = Some("A Saga Manual".to_string());
+        ok_req.origin = Some("skeleton".to_string());
+        ok_req.style = Some("combat".to_string());
+        ok_req.mode = Some("group".to_string());
+        ok_req.premise = "Invasão da cidadela".to_string();
+        ok_req.manual_skeleton = Some(json!({
+            "acts": [
+                { "act_number": 1, "title": "Ato I: A Brecha", "synopsis": "Romper o portão" },
+                { "act_number": 2, "title": "Ato II: O Trono", "synopsis": "Enfrentar o general" }
+            ]
+        }));
+        let (ok_status, Json(body)) =
+            create_campaign(HeaderMap::new(), State(state), Json(ok_req)).await;
+        assert_eq!(ok_status, StatusCode::CREATED);
+        let cid = body["campaign_id"].as_str().unwrap().to_string();
+        assert_eq!(body["current_act_title"], "Ato I: A Brecha");
+        assert_eq!(body["status"], "lobby");
+        cleanup_campaign(&cid);
+    }
+
+    #[tokio::test]
+    async fn test_group_lobby_concurrent_hero_selection() {
+        let state = test_server_state();
+        let mut req = base_create_req();
+        req.origin = Some("ready_made".to_string());
+        req.ready_made_id = Some("preset_balanced_ash_crown".to_string());
+        req.mode = Some("group".to_string());
+
+        let (_, Json(created)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req)).await;
+        let cid = created["campaign_id"].as_str().unwrap().to_string();
+
+        let sel_a = SelectLobbyHeroesRequest {
+            player_id: Some("player_a".to_string()),
+            heroes: vec![crate::api::models::LobbyHeroInput {
+                hero_id: Some("hero_a".to_string()),
+                player_id: Some("player_a".to_string()),
+                name: "Aldric".to_string(),
+                race: "Anão".to_string(),
+                class_name: "Fighter".to_string(),
+                avatar_url: Some("/avatars/aldric.png".to_string()),
+                stats: json!({ "hp": 32, "ac": 18 }),
+            }],
+        };
+        let sel_b = SelectLobbyHeroesRequest {
+            player_id: Some("player_b".to_string()),
+            heroes: vec![crate::api::models::LobbyHeroInput {
+                hero_id: Some("hero_b".to_string()),
+                player_id: Some("player_b".to_string()),
+                name: "Lyra".to_string(),
+                race: "Elfa".to_string(),
+                class_name: "Bard".to_string(),
+                avatar_url: Some("/avatars/lyra.png".to_string()),
+                stats: json!({ "hp": 22, "ac": 14 }),
+            }],
+        };
+
+        let (res_a, res_b) = tokio::join!(
+            select_lobby_heroes(Path(cid.clone()), State(state.clone()), Json(sel_a)),
+            select_lobby_heroes(Path(cid.clone()), State(state.clone()), Json(sel_b))
+        );
+        assert_eq!(res_a.0, StatusCode::OK);
+        assert_eq!(res_b.0, StatusCode::OK);
+
+        let (_, Json(camp_state)) = get_campaign_state(Path(cid.clone()), State(state)).await;
+        let heroes = camp_state["lobby_heroes"].as_array().unwrap();
+        assert_eq!(heroes.len(), 2);
+        assert!(heroes.iter().any(|h| h["name"] == "Aldric"));
+        assert!(heroes.iter().any(|h| h["name"] == "Lyra"));
+
+        cleanup_campaign(&cid);
+    }
+
+    #[tokio::test]
+    async fn test_full_lobby_ws_first_scene_and_conclude_flow() {
+        let state = test_server_state();
+
+        let mut req = base_create_req();
+        req.origin = Some("ready_made".to_string());
+        req.ready_made_id = Some("preset_combat_iron_citadel".to_string());
+        req.mode = Some("solo".to_string());
+
+        let (create_status, Json(created)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req)).await;
+        assert_eq!(create_status, StatusCode::CREATED);
+        let cid = created["campaign_id"].as_str().unwrap().to_string();
+        let room_code = created["room_code"].as_str().unwrap().to_string();
+
+        let mut ws_rx = {
+            let channels = state.channels.read().await;
+            channels.get(&room_code).unwrap().subscribe()
+        };
+
+        // 2. Tentar start-first-scene sem heróis selecionados deve retornar 400
+        let (early_status, _) =
+            start_first_scene(Path(cid.clone()), State(state.clone()), None).await;
+        assert_eq!(early_status, StatusCode::BAD_REQUEST);
+
+        // 3. Seleciona 2 heróis no lobby (modo solo)
+        let select_req = SelectLobbyHeroesRequest {
+            player_id: None,
+            heroes: vec![
+                crate::api::models::LobbyHeroInput {
+                    hero_id: None,
+                    player_id: None,
+                    name: "Kael".to_string(),
+                    race: "Humano".to_string(),
+                    class_name: "Paladin".to_string(),
+                    avatar_url: Some("/avatars/kael.png".to_string()),
+                    stats: json!({ "hp": 30, "ac": 18, "str": 16 }),
+                },
+                crate::api::models::LobbyHeroInput {
+                    hero_id: None,
+                    player_id: None,
+                    name: "Mira".to_string(),
+                    race: "Elfa".to_string(),
+                    class_name: "Wizard".to_string(),
+                    avatar_url: Some("/avatars/mira.png".to_string()),
+                    stats: json!({ "hp": 18, "ac": 13, "int": 17 }),
+                },
+            ],
+        };
+        let (sel_status, _) =
+            select_lobby_heroes(Path(cid.clone()), State(state.clone()), Json(select_req)).await;
+        assert_eq!(sel_status, StatusCode::OK);
+        let ws_lobby_msg: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ws_lobby_msg["type"], "LOBBY_UPDATED");
+        assert_eq!(ws_lobby_msg["lobby_heroes"].as_array().unwrap().len(), 2);
+
+        // 4. Envia chat no lobby (0 tokens)
+        let chat_req = LobbyChatRequest {
+            sender_id: "player_1".to_string(),
+            sender_name: "Kael".to_string(),
+            text: "Prontos para o cerco!".to_string(),
+        };
+        let (chat_status, _) =
+            send_lobby_chat(Path(cid.clone()), State(state.clone()), Json(chat_req)).await;
+        assert_eq!(chat_status, StatusCode::OK);
+        let ws_chat_msg: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ws_chat_msg["type"], "LOBBY_CHAT");
+        assert_eq!(ws_chat_msg["text"], "Prontos para o cerco!");
+
+        // 5. Inicia a 1ª cena
+        let (start_status, Json(started)) =
+            start_first_scene(Path(cid.clone()), State(state.clone()), None).await;
+        assert_eq!(start_status, StatusCode::OK);
+        assert_eq!(started["status"], "active");
+        assert_eq!(started["style"], "combat");
+        let participants = started["scene"]["participants"].as_array().unwrap();
+        assert!(participants.iter().any(|p| p["name"] == "Kael"));
+        assert!(participants.iter().any(|p| p["name"] == "Mira"));
+
+        let ws_scene_msg: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ws_scene_msg["type"], "SCENE_STARTED");
+
+        // Chamada duplicada de start-first-scene deve falhar com 409 CONFLICT
+        let (dup_start_status, _) =
+            start_first_scene(Path(cid.clone()), State(state.clone()), None).await;
+        assert_eq!(dup_start_status, StatusCode::CONFLICT);
+
+        // 6. Conclui a campanha
+        let (conc_status, Json(concluded)) =
+            conclude_campaign(Path(cid.clone()), State(state.clone()), None).await;
+        assert_eq!(conc_status, StatusCode::OK);
+        assert_eq!(concluded["status"], "concluded");
+        assert!(!concluded["epilogue"].as_str().unwrap().is_empty());
+
+        let ws_conc_msg: Value = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ws_conc_msg["type"], "CAMPAIGN_CONCLUDED");
+
+        // Chamada duplicada de conclude deve retornar 409 CONFLICT
+        let (dup_conc_status, _) =
+            conclude_campaign(Path(cid.clone()), State(state), Json(ConcludeCampaignRequest::default()).into())
+                .await;
+        assert_eq!(dup_conc_status, StatusCode::CONFLICT);
+
+        cleanup_campaign(&cid);
+    }
+
+    #[tokio::test]
+    async fn test_multi_act_scene_transitions_turn_guard_and_defeat_floor() {
+        let state = test_server_state();
+
+        let mut req = base_create_req();
+        req.origin = Some("ready_made".to_string());
+        req.ready_made_id = Some("preset_combat_iron_citadel".to_string());
+        req.mode = Some("solo".to_string());
+
+        let (create_status, Json(created)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req)).await;
+        assert_eq!(create_status, StatusCode::CREATED);
+        let cid = created["campaign_id"].as_str().unwrap().to_string();
+
+        let sel_req = SelectLobbyHeroesRequest {
+            player_id: None,
+            heroes: vec![crate::api::models::LobbyHeroInput {
+                hero_id: Some("hero_kael".to_string()),
+                player_id: None,
+                name: "Kael".to_string(),
+                race: "Humano".to_string(),
+                class_name: "Paladin".to_string(),
+                avatar_url: None,
+                stats: json!({ "hp": 25, "ac": 17, "str": 16 }),
+            }],
+        };
+        let (sel_status, _) =
+            select_lobby_heroes(Path(cid.clone()), State(state.clone()), Json(sel_req)).await;
+        assert_eq!(sel_status, StatusCode::OK);
+
+        // Start Scene 1 (Act 1)
+        let (s1_status, Json(s1)) =
+            start_first_scene(Path(cid.clone()), State(state.clone()), None).await;
+        assert_eq!(s1_status, StatusCode::OK);
+        let act1_scene_id = s1["scene"]["scene_id"].as_str().unwrap().to_string();
+
+        // Simulate Kael dropping to 0 HP before PartyDefeated resolution
+        {
+            let arc = state.campaigns.read().await.get(&cid).unwrap().clone();
+            let mut camp = arc.write().await;
+            if let Some(sc) = camp.active_scene.as_mut() {
+                if let Some(hero) = sc.participants.iter_mut().find(|p| p.id == "hero_kael") {
+                    hero.current_hp = 0;
+                    hero.active_conditions.push("Incapacitado".to_string());
+                }
+            }
+        }
+
+        // Resolve Act 1 via PartyDefeated -> clears active_scene & applies 1 HP recovery floor
+        let (def_status, Json(def_body)) = crate::api::scene::resolve_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            Json(json!({ "reason": "PartyDefeated" })),
+        )
+        .await;
+        assert_eq!(def_status, StatusCode::OK);
+        assert_eq!(def_body["resolution"]["resolution_reason"], "PartyDefeated");
+
+        // Verify Kael recovered to 1 HP floor in EntityStore
+        let (_, Json(mid_state)) = get_campaign_state(Path(cid.clone()), State(state.clone())).await;
+        assert!(mid_state["active_scene"].is_null());
+        assert_eq!(mid_state["awaiting_next_scene"], true);
+        let kael_sheet = mid_state["player_entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "hero_kael")
+            .unwrap();
+        assert_eq!(kael_sheet["dnd_stats"]["current_hp"], 1);
+
+        // Calling /turn without an active_scene MUST return 409 CONFLICT (no demo tavern fallback!)
+        let (turn_status, Json(turn_err)) = crate::api::turn::process_campaign_turn(
+            Path(cid.clone()),
+            State(state.clone()),
+            Json(crate::api::models::TurnActionRequest {
+                via_type: "via1".to_string(),
+                action_id: None,
+                player_text: Some("Tentar agir sem cena".to_string()),
+                character_name: "Kael".to_string(),
+                class_name: "Paladin".to_string(),
+                actor_id: Some("hero_kael".to_string()),
+                campaign_id: None,
+                player_id: None,
+                player_code: None,
+                locale: None,
+            }),
+        )
+        .await;
+        assert_eq!(turn_status, StatusCode::CONFLICT);
+        assert_eq!(turn_err["code"], "NO_ACTIVE_SCENE_AWAITING_TRANSITION");
+
+        // Retry Act 1 via /scene/next -> fresh scene spawned (with Kael >= 1 HP)
+        let (retry_status, Json(retry_body)) = crate::api::scene::advance_to_next_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(retry_status, StatusCode::OK);
+        let retry_scene_id = retry_body["scene"]["scene_id"].as_str().unwrap().to_string();
+        assert_ne!(retry_scene_id, act1_scene_id);
+        let retry_kael = retry_body["scene"]["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "hero_kael")
+            .unwrap();
+        assert!(retry_kael["current_hp"].as_i64().unwrap() >= 1);
+
+        // Resolve via ManualResolution -> advances Act 1 -> Act 2 & increments progress_pct
+        let (res_ok, Json(res_body)) = crate::api::scene::resolve_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            Json(json!({ "reason": "ManualResolution", "force": true })),
+        )
+        .await;
+        assert_eq!(res_ok, StatusCode::OK);
+        assert_eq!(res_body["resolution"]["next_act_number"], 2);
+        assert!(res_body["resolution"]["progress_pct"].as_u64().unwrap() > 0);
+
+        // Start Act 2 scene via /scene/next
+        let (next_status, Json(next_body)) = crate::api::scene::advance_to_next_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(next_status, StatusCode::OK);
+        assert_eq!(next_body["current_act_number"], 2);
+        assert!(next_body["scene"]["scene_id"].is_string());
+
+        cleanup_campaign(&cid);
+    }
+
+    #[tokio::test]
+    async fn test_roleplay_style_non_hostile_social_npcs_and_full_campaign_completion() {
+        let state = test_server_state();
+
+        let mut req = base_create_req();
+        req.origin = Some("ready_made".to_string());
+        req.ready_made_id = Some("preset_roleplay_masquerade".to_string());
+        req.mode = Some("solo".to_string());
+        req.style = Some("roleplay".to_string());
+
+        let (create_status, Json(created)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req)).await;
+        assert_eq!(create_status, StatusCode::CREATED);
+        let cid = created["campaign_id"].as_str().unwrap().to_string();
+
+        let sel_req = SelectLobbyHeroesRequest {
+            player_id: None,
+            heroes: vec![crate::api::models::LobbyHeroInput {
+                hero_id: Some("hero_lyra".to_string()),
+                player_id: None,
+                name: "Lyra".to_string(),
+                race: "Meio-Elfa".to_string(),
+                class_name: "Bard".to_string(),
+                avatar_url: None,
+                stats: json!({ "hp": 20, "ac": 14, "cha": 18 }),
+            }],
+        };
+        let (sel_status, _) =
+            select_lobby_heroes(Path(cid.clone()), State(state.clone()), Json(sel_req)).await;
+        assert_eq!(sel_status, StatusCode::OK);
+
+        let (start_status, Json(started)) =
+            start_first_scene(Path(cid.clone()), State(state.clone()), None).await;
+        assert_eq!(start_status, StatusCode::OK);
+        let scene = &started["scene"];
+        assert_eq!(scene["in_combat"], false);
+        // Roleplay scenes should keep social/neutral NPCs non-hostile
+        let npcs: Vec<&Value> = scene["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["is_player"] == false)
+            .collect();
+        if !npcs.is_empty() {
+            assert!(
+                npcs.iter().any(|npc| npc["is_hostile"] == false),
+                "Roleplay campaign should spawn non-hostile social NPCs"
+            );
+        }
+
+        // Complete all remaining acts using ManualResolution -> /scene/next until campaign_ready_to_conclude
+        let total_acts = started["scene"]["participants"]
+            .as_array()
+            .map(|_| {
+                created["total_acts"].as_u64().unwrap_or(3)
+            })
+            .unwrap_or(3);
+        let mut reached_ready = false;
+        for step in 0..=total_acts {
+            let (rs, Json(rbody)) = crate::api::scene::resolve_scene(
+                Path(cid.clone()),
+                State(state.clone()),
+                Json(json!({ "reason": "ManualResolution", "force": true })),
+            )
+            .await;
+            assert_eq!(rs, StatusCode::OK, "resolve failed at step {}", step);
+            if rbody["resolution"]["campaign_ready_to_conclude"] == true {
+                reached_ready = true;
+                break;
+            }
+            let (ns, _) = crate::api::scene::advance_to_next_scene(
+                Path(cid.clone()),
+                State(state.clone()),
+                None,
+            )
+            .await;
+            assert_eq!(ns, StatusCode::OK);
+        }
+        assert!(reached_ready, "Should reach all_acts_completed == true");
+
+        // Conclude campaign cleanly at 100%
+        let (conc_status, Json(conc)) =
+            conclude_campaign(Path(cid.clone()), State(state.clone()), None).await;
+        assert_eq!(conc_status, StatusCode::OK);
+        assert_eq!(conc["status"], "concluded");
+        assert!(!conc["epilogue"].as_str().unwrap().is_empty());
+
+        cleanup_campaign(&cid);
+    }
+
+    #[tokio::test]
+    async fn test_group_multiplayer_host_rbac_on_scene_next_and_conclude() {
+        let state = test_server_state();
+
+        let mut req = base_create_req();
+        req.origin = Some("ready_made".to_string());
+        req.ready_made_id = Some("preset_balanced_ash_crown".to_string());
+        req.mode = Some("group".to_string());
+        req.host_player_name = "HostAldric".to_string();
+        req.host_class = "Fighter".to_string();
+
+        let (create_status, Json(created)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req)).await;
+        assert_eq!(create_status, StatusCode::CREATED);
+        let cid = created["campaign_id"].as_str().unwrap().to_string();
+        let room_code = created["room_code"].as_str().unwrap().to_string();
+        let host_id = created["player_id"].as_str().unwrap().to_string();
+        let host_code = created["player_code"].as_str().unwrap().to_string();
+
+        // Guest joins group campaign
+        let join_req = JoinCampaignRequest {
+            campaign_id: Some(cid.clone()),
+            room_code,
+            player_name: "GuestAria".to_string(),
+            class_name: "Rogue".to_string(),
+            player_code: Some("G42".to_string()),
+            is_single_terminal: None,
+        };
+        let (join_status, Json(joined)) =
+            join_campaign(State(state.clone()), Json(join_req)).await;
+        assert_eq!(join_status, StatusCode::OK);
+        let guest_id = joined["player_id"].as_str().unwrap().to_string();
+
+        // Select heroes for both host and guest
+        let sel_host = SelectLobbyHeroesRequest {
+            player_id: Some(host_id.clone()),
+            heroes: vec![crate::api::models::LobbyHeroInput {
+                hero_id: Some("hero_host".to_string()),
+                player_id: Some(host_id.clone()),
+                name: "Aldric".to_string(),
+                race: "Humano".to_string(),
+                class_name: "Fighter".to_string(),
+                avatar_url: None,
+                stats: json!({ "hp": 28, "ac": 17 }),
+            }],
+        };
+        let sel_guest = SelectLobbyHeroesRequest {
+            player_id: Some(guest_id.clone()),
+            heroes: vec![crate::api::models::LobbyHeroInput {
+                hero_id: Some("hero_guest".to_string()),
+                player_id: Some(guest_id.clone()),
+                name: "Aria".to_string(),
+                race: "Elfa".to_string(),
+                class_name: "Rogue".to_string(),
+                avatar_url: None,
+                stats: json!({ "hp": 21, "ac": 15 }),
+            }],
+        };
+        assert_eq!(
+            select_lobby_heroes(Path(cid.clone()), State(state.clone()), Json(sel_host))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            select_lobby_heroes(Path(cid.clone()), State(state.clone()), Json(sel_guest))
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        // Host starts first scene
+        let (s_status, _) = start_first_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            Some(Json(crate::api::models::StartFirstSceneRequest {
+                title: None,
+                location: None,
+                player_id: Some(host_id.clone()),
+                player_code: Some(host_code.clone()),
+            })),
+        )
+        .await;
+        assert_eq!(s_status, StatusCode::OK);
+
+        // Guest CANNOT resolve scene
+        let (guest_res_status, Json(guest_res_err)) = crate::api::scene::resolve_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            Json(json!({ "reason": "ManualResolution", "force": true, "player_id": guest_id, "player_code": "G42" })),
+        )
+        .await;
+        assert_eq!(guest_res_status, StatusCode::FORBIDDEN);
+        assert_eq!(guest_res_err["code"], "HOST_PERMISSION_REQUIRED");
+
+        // Host resolves scene
+        let (host_res_status, _) = crate::api::scene::resolve_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            Json(json!({ "reason": "ManualResolution", "force": true, "player_id": host_id, "player_code": host_code })),
+        )
+        .await;
+        assert_eq!(host_res_status, StatusCode::OK);
+
+        // Guest CANNOT advance to next scene
+        let (guest_next_status, Json(guest_next_err)) = crate::api::scene::advance_to_next_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            Some(Json(crate::api::models::NextSceneRequest {
+                title: None,
+                location: None,
+                player_id: Some(guest_id.clone()),
+                player_code: Some("G42".to_string()),
+            })),
+        )
+        .await;
+        assert_eq!(guest_next_status, StatusCode::FORBIDDEN);
+        assert_eq!(guest_next_err["code"], "HOST_PERMISSION_REQUIRED");
+
+        // Guest CANNOT conclude campaign
+        let (guest_conc_status, Json(guest_conc_err)) = conclude_campaign(
+            Path(cid.clone()),
+            State(state.clone()),
+            Some(Json(ConcludeCampaignRequest {
+                final_notes: None,
+                player_id: Some(guest_id.clone()),
+                player_code: Some("G42".to_string()),
+            })),
+        )
+        .await;
+        assert_eq!(guest_conc_status, StatusCode::FORBIDDEN);
+        assert_eq!(guest_conc_err["code"], "HOST_PERMISSION_REQUIRED");
+
+        // Host CAN advance to next scene and conclude campaign
+        let (host_next_status, _) = crate::api::scene::advance_to_next_scene(
+            Path(cid.clone()),
+            State(state.clone()),
+            Some(Json(crate::api::models::NextSceneRequest {
+                title: None,
+                location: None,
+                player_id: Some(host_id.clone()),
+                player_code: Some(host_code.clone()),
+            })),
+        )
+        .await;
+        assert_eq!(host_next_status, StatusCode::OK);
+
+        let (host_conc_status, _) = conclude_campaign(
+            Path(cid.clone()),
+            State(state.clone()),
+            Some(Json(ConcludeCampaignRequest {
+                final_notes: None,
+                player_id: Some(host_id),
+                player_code: Some(host_code),
+            })),
+        )
+        .await;
+        assert_eq!(host_conc_status, StatusCode::OK);
+
+        cleanup_campaign(&cid);
+    }
+
+    #[tokio::test]
+    async fn test_list_saved_campaigns_isolated_by_user() {
+        let state = test_server_state();
+        let (user_a, _, _) = state
+            .user_store
+            .register("alpha_iso_2026@gmail.com", "User Alpha", "StrongPass1!", None)
+            .await
+            .unwrap();
+        let (_, token_a) = state
+            .user_store
+            .login("alpha_iso_2026@gmail.com", "StrongPass1!")
+            .await
+            .unwrap();
+        let (_, _, _) = state
+            .user_store
+            .register("beta_iso_2026@gmail.com", "User Beta", "StrongPass1!", None)
+            .await
+            .unwrap();
+        let (_, token_b) = state
+            .user_store
+            .login("beta_iso_2026@gmail.com", "StrongPass1!")
+            .await
+            .unwrap();
+
+        let mut headers_a = HeaderMap::new();
+        headers_a.insert("authorization", format!("Bearer {}", token_a).parse().unwrap());
+        let mut headers_b = HeaderMap::new();
+        headers_b.insert("authorization", format!("Bearer {}", token_b).parse().unwrap());
+
+        let mut req = base_create_req();
+        req.origin = Some("ready_made".to_string());
+        req.ready_made_id = Some("preset_balanced_ash_crown".to_string());
+        req.mode = Some("solo".to_string());
+
+        let (create_status, Json(created)) =
+            create_campaign(headers_a.clone(), State(state.clone()), Json(req)).await;
+        assert_eq!(create_status, StatusCode::CREATED);
+        let cid = created["campaign_id"].as_str().unwrap().to_string();
+
+        // User A MUST see their campaign
+        let (st_a, Json(list_a)) = list_saved_campaigns(headers_a, State(state.clone())).await;
+        assert_eq!(st_a, StatusCode::OK);
+        let arr_a = list_a["campaigns"].as_array().unwrap();
+        assert_eq!(arr_a.len(), 1);
+        assert_eq!(arr_a[0]["id"], cid);
+        assert_eq!(arr_a[0]["owner_user_id"], user_a.id);
+
+        // Brand-new User B MUST see 0 campaigns (not A's campaigns!)
+        let (st_b, Json(list_b)) = list_saved_campaigns(headers_b, State(state.clone())).await;
+        assert_eq!(st_b, StatusCode::OK);
+        let arr_b = list_b["campaigns"].as_array().unwrap();
+        assert!(!arr_b.iter().any(|c| c["id"] == cid));
+
+        cleanup_campaign(&cid);
+    }
+
+    #[tokio::test]
+    async fn test_dwarf_speed_neutral_anciano_and_ally_xp() {
+        let state = test_server_state();
+
+        let mut req = base_create_req();
+        req.origin = Some("ready_made".to_string());
+        req.ready_made_id = Some("preset_balanced_ash_crown".to_string());
+        req.mode = Some("solo".to_string());
+
+        let (create_status, Json(created)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req)).await;
+        assert_eq!(create_status, StatusCode::CREATED);
+        let cid = created["campaign_id"].as_str().unwrap().to_string();
+
+        let sel_req = SelectLobbyHeroesRequest {
+            player_id: None,
+            heroes: vec![crate::api::models::LobbyHeroInput {
+                hero_id: Some("hero_kragor".to_string()),
+                player_id: None,
+                name: "Kragor".to_string(),
+                race: "Anão".to_string(),
+                class_name: "Barbarian".to_string(),
+                avatar_url: None,
+                stats: json!({ "hp": 14, "ac": 14, "speed": 25 }),
+            }],
+        };
+        assert_eq!(
+            select_lobby_heroes(Path(cid.clone()), State(state.clone()), Json(sel_req))
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        let (s_status, Json(started)) =
+            start_first_scene(Path(cid.clone()), State(state.clone()), None).await;
+        assert_eq!(s_status, StatusCode::OK);
+
+        let participants = started["scene"]["participants"].as_array().unwrap();
+        let kragor = participants
+            .iter()
+            .find(|p| p["id"] == "hero_kragor")
+            .unwrap();
+        assert_eq!(kragor["actions_budget"]["base_speed_ft"], 25);
+        assert_eq!(kragor["actions_budget"]["movement_remaining_ft"], 25);
+
+        // Ancião do Clã da Borda must be neutral non-hostile (is_hostile: false), NOT an enemy!
+        if let Some(anciao) = participants
+            .iter()
+            .find(|p| p["name"].as_str().unwrap_or("").contains("Ancião"))
+        {
+            assert_eq!(anciao["is_hostile"], false);
+        }
+
+        // Simulate victory triggered inside advance_to_next_player_and_run_npcs -> caller awards real non-zero XP
+        {
+            let arc = state.campaigns.read().await.get(&cid).unwrap().clone();
+            let mut camp = arc.write().await;
+            let store = camp.get_entity_store().unwrap();
+            let scene = camp.active_scene.as_mut().unwrap();
+            for p in scene.participants.iter_mut() {
+                if !p.is_player && p.is_hostile {
+                    p.current_hp = 0;
+                    p.is_dead = true;
+                }
+            }
+            let (total_xp, per_hero) =
+                crate::llm::EnvironmentAgent::award_combat_xp(scene, &store);
+            assert!(total_xp > 0);
+            assert_eq!(per_hero, total_xp);
+        }
+
+        cleanup_campaign(&cid);
+    }
 }

@@ -1,3 +1,4 @@
+use crate::llm::deepseek::DeepSeekClient;
 use crate::llm::gemini::GeminiClient;
 use crate::narrative::entity_store::EntityStore;
 use crate::narrative::living_scene::{
@@ -25,17 +26,35 @@ pub struct EnvironmentTurnOutput {
 
 pub struct EnvironmentAgent {
     pub gemini: GeminiClient,
+    pub deepseek: Option<DeepSeekClient>,
 }
 
 impl EnvironmentAgent {
     pub fn new(api_key: String) -> Self {
         Self {
             gemini: GeminiClient::new(api_key),
+            deepseek: None,
         }
     }
 
     pub fn with_client(gemini: GeminiClient) -> Self {
-        Self { gemini }
+        Self {
+            gemini,
+            deepseek: None,
+        }
+    }
+
+    pub fn with_clients(gemini: GeminiClient, deepseek: Option<DeepSeekClient>) -> Self {
+        Self { gemini, deepseek }
+    }
+
+    pub fn has_llm(&self) -> bool {
+        crate::llm::is_configured_api_key(&self.gemini.api_key)
+            || self
+                .deepseek
+                .as_ref()
+                .map(|d| crate::llm::is_configured_api_key(&d.api_key))
+                .unwrap_or(false)
     }
 
     /// Gera dinamicamente a configuração inicial de uma Cena Viva (Título, Local, Narração de Abertura, Objetivos, NPCs e Opções de Cenário Via 2) a partir do Esqueleto Narrativo e da Crônica da Campanha
@@ -57,18 +76,43 @@ impl EnvironmentAgent {
             key_milestones.join(" | ")
         };
 
-        let system_instruction = "Você é o Agente de Ambiente e Diretor Tático D&D 5e (Gemini Flash-Lite). \
-Sua missão é criar o payload dinâmico de abertura de uma CENA VIVA interativa estritamente fiel à PREMISSA, ao ATO ATUAL do Esqueleto Narrativo e ao PRÓLOGO ÉPICO / WORLDBUILDING da campanha. \
-DIRETRIZ DE ABERTURA E AMBIENTAÇÃO: \
-A narração de abertura (`opening_narration`) DEVE ter de 3 a 4 parágrafos literários imersivos. Ela deve conectar o ambiente imediato à geopolítica e história mais ampla do reino descrita no prólogo, para que a transição seja cadenciada e épica, antes de focar na postura tática dos heróis e na reação ativa dos NPCs ou inimigos. \
-DIRETRIZ DE ITENS / TESOUROS OCULTOS E SURPRESAS (D&D 5E): \
-Em todas as cenas, você DEVE colocar de 1 a 3 itens em `scene_loot`, mas eles começam OCULTOS (`is_hidden: true`). Na narração de abertura (`opening_narration`), insira PISTAS SENSORIAIS SUTIS (ex: reflexo de metal sob escombros, aroma de ervas alquímicas, fendas no piso, armaduras rúnicas em inimigos) para que o jogador INTUA que há segredos ou tesouros no local e decida investigar. NUNCA revele uma lista de compras explícita. Itens também podem ser saqueados de inimigos derrotados. \
-- Itens recomendados: Armaduras de Mithral, Poções, Pergaminhos, Relíquias do cenário. \
+        let lower_ctx = format!("{} {}", premise, literary_style).to_lowercase();
+        let is_roleplay_focus = lower_ctx.contains("roleplay")
+            || lower_ctx.contains("interpretação")
+            || lower_ctx.contains("intriga")
+            || lower_ctx.contains("mistério")
+            || lower_ctx.contains("social")
+            || lower_ctx.contains("investigação")
+            || lower_ctx.contains("drama")
+            || lower_ctx.contains("confessam")
+            || lower_ctx.contains("maldição");
+
+        let loot_guideline = if is_roleplay_focus {
+            "DIRETRIZ DE PISTAS E ITENS (MODO ROLEPLAY / INTRIGA): \
+Esta campanha tem foco narrativo/social. NÃO force loot genérico de masmorra (ex: NÃO use reflexo de metal sob escombros, aroma de ervas alquímicas, frascos de vidro ou armaduras rúnicas em inimigos se não fizer sentido). \
+Se houver algo em `scene_loot`, use 0 a 1 pista narrativa/social coerente (ex: carta selada, documento incriminador, medalhão familiar, diário ou objeto pessoal) com `is_hidden: true`. Caso contrário, deixe `scene_loot` como array vazio `[]`."
+        } else {
+            "DIRETRIZ DE ITENS / TESOUROS OCULTOS E SURPRESAS (D&D 5E): \
+Em todas as cenas, você DEVE colocar de 1 a 3 itens em `scene_loot`, mas eles começam OCULTOS (`is_hidden: true`). Na narração de abertura (`opening_narration`), insira PISTAS SENSORIAIS SUTIS coerentes com o cenário para que o jogador INTUA que há segredos ou tesouros no local e decida investigar. NUNCA revele uma lista de compras explícita. Itens também podem ser saqueados de inimigos derrotados. \
+- Itens recomendados: Armaduras de Mithral, Poções, Pergaminhos, Relíquias do cenário."
+        };
+
+        let style_voice_rule = crate::llm::build_literary_voice_directive(literary_style);
+
+        let system_instruction_owned = format!(
+            "Você é o Agente de Ambiente e Diretor Tático D&D 5e (Gemini Flash-Lite). \
+Sua missão é criar o payload dinâmico de abertura de uma CENA VIVA interativa estritamente fiel à PREMISSA, ao ATO ATUAL do Esqueleto Narrativo e ao TEXTO RECENTE DA CRÔNICA / PRÓLOGO. \
+REGRA DE IDIOMA OBRIGATÓRIA: TODOS os campos de texto do JSON (`title`, `location`, `opening_narration`, `objectives`, `active_npcs`, `scene_loot`, e TODOS os `title`, `description` e `tacticalBenefit` de `scenario_options`) DEVEM estar escritos em Português do Brasil (pt-BR). NUNCA misture termos em inglês (ex: escreva 'bruxo' e não 'warlock'; NUNCA escreva botões em inglês). \
+{} \
+REGRA DE CONTINUIDADE (SEM REPETIÇÃO): \
+NÃO reconte os eventos já narrados no prólogo (`TEXTO RECENTE DA CRÔNICA`). A `opening_narration` DEVE continuar imediatamente a partir do gancho final do prólogo, avançando a cena com novas reações dos NPCs e novas consequências concretas. \
+REGRA DE NPCs: Todo NPC em `active_npcs` DEVE ter nome próprio coerente com a estética da campanha (nunca rótulos anônimos como 'Esposa do Barão'). \
+{} \
 Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
-{
+{{
   \"title\": \"Título específico e evocativo da cena atual\",
   \"location\": \"Nome exato do local onde a cena acontece na história\",
-  \"opening_narration\": \"3 a 4 parágrafos substanciais e imersivos que conectam o local imediato ao contexto maior do reino e à atmosfera da campanha, detalhando sensorialmente o terreno, as pistas de segredos ocultos, o posicionamento dos heróis e a primeira ação ou postura hostil ativa dos NPCs/inimigos\",
+  \"opening_narration\": \"3 a 4 parágrafos substanciais e imersivos que conectam o local imediato ao contexto maior da campanha, detalhando sensorialmente o terreno, o posicionamento dos heróis e a primeira ação ou postura dos NPCs\",
   \"objectives\": [
     \"Objetivo claro 1 derivado dos marcos do ato\",
     \"Objetivo claro 2 derivado dos marcos do ato\",
@@ -79,7 +123,7 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
     \"Nome do NPC ou Inimigo 2 presente na cena\"
   ],
   \"scene_loot\": [
-    {
+    {{
       \"id\": \"loot_1\",
       \"name\": \"Nome do Item ou Relíquia\",
       \"item_type\": \"Arma Mágica\" ou \"Armadura\" ou \"Poção\" ou \"Relíquia\",
@@ -87,44 +131,48 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
       \"rarity\": \"Incomum\" ou \"Raro\" ou \"Muito Raro\",
       \"mechanical_bonus\": \"Ex: +1 no acerto / Resistência a Frio / Cura 4d4+4\",
       \"location_hint\": \"Ex: No baú de ferro dos mineiros / Guardado na alcova secreta / Empunhado pelo Boss\"
-    }
+    }}
   ],
   \"scenario_options\": [
-    {
+    {{
       \"id\": \"scen_opt_1\",
-      \"title\": \"Título curto da ação contextual no cenário\",
-      \"description\": \"O que o personagem faz interagindo com elementos desta cena específica\",
+      \"title\": \"Título curto da ação contextual no cenário (em pt-BR)\",
+      \"description\": \"O que o personagem faz interagindo com elementos desta cena específica (em pt-BR)\",
       \"actionCost\": \"action\",
-      \"skillCheckSuggested\": {
+      \"skillCheckSuggested\": {{
         \"skill\": \"Perception\",
         \"dcEstimate\": 13
-      },
-      \"tacticalBenefit\": \"Vantagem tática ou descoberta narrativa obtida em caso de sucesso\"
-    },
-    {
+      }},
+      \"tacticalBenefit\": \"Vantagem tática ou descoberta narrativa obtida em caso de sucesso (em pt-BR)\"
+    }},
+    {{
       \"id\": \"scen_opt_2\",
-      \"title\": \"Segunda opção tática/social específica da cena\",
-      \"description\": \"Descrição ligada aos NPCs ou terreno da história\",
+      \"title\": \"Segunda opção tática/social específica da cena (em pt-BR)\",
+      \"description\": \"Descrição ligada aos NPCs ou terreno da história (em pt-BR)\",
       \"actionCost\": \"action\",
-      \"skillCheckSuggested\": {
+      \"skillCheckSuggested\": {{
         \"skill\": \"Insight\",
         \"dcEstimate\": 14
-      },
-      \"tacticalBenefit\": \"Benefício tático ou social\"
-    },
-    {
+      }},
+      \"tacticalBenefit\": \"Benefício tático ou social (em pt-BR)\"
+    }},
+    {{
       \"id\": \"scen_opt_3\",
-      \"title\": \"Manobra de terreno/posicionamento na cena\",
-      \"description\": \"Uso criativo do ambiente descrito\",
+      \"title\": \"Manobra ou observação contextual na cena (em pt-BR)\",
+      \"description\": \"Uso criativo do ambiente descrito (em pt-BR)\",
       \"actionCost\": \"bonus_action\",
-      \"skillCheckSuggested\": {
+      \"skillCheckSuggested\": {{
         \"skill\": \"Stealth\",
         \"dcEstimate\": 12
-      },
-      \"tacticalBenefit\": \"Cobertura ou vantagem posicional\"
-    }
+      }},
+      \"tacticalBenefit\": \"Cobertura ou vantagem posicional/social (em pt-BR)\"
+    }}
   ]
-}";
+}}",
+            style_voice_rule,
+            loot_guideline
+        );
+        let system_instruction = system_instruction_owned.as_str();
 
         let prompt = format!(
             "PREMISSA DA CAMPANHA:\n{}\n\nESTILO LITERÁRIO:\n{}\n\nATO ATUAL (ATO {} — {}):\nSinopse do Ato: {}\nMarcos Obrigatórios do Ato: {}\n\nTEXTO RECENTE DA CRÔNICA / PRÓLOGO:\n{}\n\nGere agora o JSON completo da Cena Viva para este momento da história.",
@@ -183,7 +231,14 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
             })
             .collect();
 
-        if let Ok(raw) = self.gemini.generate_narrative(&prompt, system_instruction).await {
+        if let Ok(raw) = crate::llm::generate_json_resilient(
+            &self.gemini,
+            self.deepseek.as_ref(),
+            &prompt,
+            system_instruction,
+        )
+        .await
+        {
             let clean = Self::extract_json(&raw);
             if let Ok(parsed) = serde_json::from_str::<Value>(&clean) {
                 let title = parsed["title"]
@@ -348,6 +403,61 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
         }
     }
 
+    /// Sincroniza HP e condições de todos os heróis da cena para o EntityStore (com piso opcional, ex: 1 HP pós-derrota)
+    pub fn sync_participants_to_store(
+        scene: &LivingScene,
+        entity_store: &EntityStore,
+        floor_hp: Option<i32>,
+        clear_fatal_conditions: bool,
+    ) {
+        let Ok(mut players) = entity_store.list_player_entities() else {
+            return;
+        };
+        for p in scene.participants.iter().filter(|p| p.is_player) {
+            if let Some(sheet) = players
+                .iter_mut()
+                .find(|sh| sh.id == p.id || sh.name.eq_ignore_ascii_case(&p.name))
+            {
+                let max_hp = sheet
+                    .dnd_stats
+                    .as_ref()
+                    .map(|d| d.max_hp)
+                    .filter(|&h| h > 0)
+                    .unwrap_or(p.max_hp.max(1));
+                let target_hp = match floor_hp {
+                    Some(floor) => p.current_hp.max(floor).min(max_hp),
+                    None => p.current_hp.max(0).min(max_hp),
+                };
+                if let Some(ref mut dnd) = sheet.dnd_stats {
+                    dnd.current_hp = target_hp;
+                }
+                if let Some(full_sheet) = sheet.custom_flags.get_mut("full_sheet") {
+                    if let Some(vitals) = full_sheet.get_mut("vitals") {
+                        if let Some(obj) = vitals.as_object_mut() {
+                            obj.insert("hpCurrent".to_string(), json!(target_hp));
+                        }
+                    }
+                }
+                let mut conds = p.active_conditions.clone();
+                if clear_fatal_conditions {
+                    conds.retain(|c| {
+                        !matches!(
+                            c.to_ascii_lowercase().as_str(),
+                            "dead" | "unconscious" | "dying"
+                        )
+                    });
+                    if !conds.iter().any(|c| c.eq_ignore_ascii_case("Recovered")) {
+                        conds.push("Recovered".to_string());
+                    }
+                }
+                sheet
+                    .custom_flags
+                    .insert("active_conditions".to_string(), json!(conds));
+                let _ = entity_store.save_player_entity(sheet);
+            }
+        }
+    }
+
     /// Verifica se todos os inimigos hostis foram derrotados e aplica o estado de Vitória Tática
     pub fn check_and_apply_combat_victory(scene: &mut LivingScene) -> bool {
         let had_hostiles = scene.participants.iter().any(|p| !p.is_player && p.is_hostile);
@@ -378,6 +488,100 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
             return true;
         }
         false
+    }
+
+    fn grant_xp_to_party(
+        scene: &mut LivingScene,
+        entity_store: &EntityStore,
+        total_xp: u32,
+    ) -> (u32, u32) {
+        let players = entity_store.list_player_entities().unwrap_or_default();
+        let num_heroes = players.len().max(1) as u32;
+        let xp_per_hero = (total_xp / num_heroes).max(25);
+
+        for mut player in players {
+            let cur_xp = player
+                .custom_flags
+                .get("xp")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    player
+                        .custom_flags
+                        .get("full_sheet")
+                        .and_then(|fs| fs.get("experiencePoints"))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0) as u32;
+
+            let new_xp = cur_xp.saturating_add(xp_per_hero);
+            let cur_level = player
+                .custom_flags
+                .get("level")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as u8;
+
+            let new_level = Advancement::level_for_xp(new_xp).max(cur_level);
+            let gained_levels = new_level.saturating_sub(cur_level) as i32;
+
+            player.custom_flags.insert("xp".to_string(), json!(new_xp));
+            player.custom_flags.insert("level".to_string(), json!(new_level));
+
+            let mut updated_max_hp: Option<i32> = None;
+            if gained_levels > 0 {
+                if let Some(ref mut dnd) = player.dnd_stats {
+                    let con_mod = dnd
+                        .ability_scores
+                        .get("CON")
+                        .map(|c| (c - 10).div_euclid(2))
+                        .unwrap_or(1);
+                    let hp_gain = gained_levels * (5 + con_mod).max(1);
+                    dnd.max_hp = (dnd.max_hp + hp_gain).max(1);
+                    dnd.current_hp = (dnd.current_hp + hp_gain).min(dnd.max_hp);
+                    updated_max_hp = Some(dnd.max_hp);
+                }
+            }
+
+            if let Some(fs) = player.custom_flags.get_mut("full_sheet") {
+                if let Some(obj) = fs.as_object_mut() {
+                    obj.insert("experiencePoints".to_string(), json!(new_xp));
+                    obj.insert("level".to_string(), json!(new_level));
+                    if let Some(new_max) = updated_max_hp {
+                        if let Some(vitals) = obj.get_mut("vitals").and_then(|v| v.as_object_mut()) {
+                            vitals.insert("hpMax".to_string(), json!(new_max));
+                        }
+                    }
+                }
+            }
+
+            let _ = entity_store.save_player_entity(&player);
+            println!(
+                ">>> [XP D&D 5E] Concedido +{} XP para {} (Total: {} XP, Nível: {})",
+                xp_per_hero, player.name, new_xp, new_level
+            );
+        }
+
+        scene.xp_awarded = true;
+        scene.total_xp_awarded = total_xp;
+        (total_xp, xp_per_hero)
+    }
+
+    /// Calcula e concede XP narrativo moderado ao concluir marcos/objetivos sem combate (ex: modo roleplay)
+    pub fn award_narrative_xp(
+        scene: &mut LivingScene,
+        entity_store: &EntityStore,
+        act_number: u32,
+    ) -> (u32, u32) {
+        if scene.xp_awarded {
+            return (scene.total_xp_awarded, 0);
+        }
+        let num_players = scene
+            .participants
+            .iter()
+            .filter(|p| p.is_player)
+            .count()
+            .max(1) as u32;
+        let total_xp = 50 * act_number.max(1) * num_players;
+        Self::grant_xp_to_party(scene, entity_store, total_xp)
     }
 
     /// Calcula e concede XP do D&D 5e para os heróis da comitiva ao derrotar monstros
@@ -421,54 +625,7 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
             total_xp = 50; // Fallback mínimo por vitória
         }
 
-        // Obtém lista de heróis do jogador
-        let players = entity_store.list_player_entities().unwrap_or_default();
-        let num_heroes = players.len().max(1) as u32;
-        let xp_per_hero = (total_xp / num_heroes).max(25);
-
-        for mut player in players {
-            let cur_xp = player
-                .custom_flags
-                .get("xp")
-                .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    player
-                        .custom_flags
-                        .get("full_sheet")
-                        .and_then(|fs| fs.get("experiencePoints"))
-                        .and_then(|v| v.as_u64())
-                })
-                .unwrap_or(0) as u32;
-
-            let new_xp = cur_xp.saturating_add(xp_per_hero);
-            let cur_level = player
-                .custom_flags
-                .get("level")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1) as u8;
-
-            let new_level = Advancement::level_for_xp(new_xp).max(cur_level);
-
-            player.custom_flags.insert("xp".to_string(), json!(new_xp));
-            player.custom_flags.insert("level".to_string(), json!(new_level));
-
-            if let Some(fs) = player.custom_flags.get_mut("full_sheet") {
-                if let Some(obj) = fs.as_object_mut() {
-                    obj.insert("experiencePoints".to_string(), json!(new_xp));
-                    obj.insert("level".to_string(), json!(new_level));
-                }
-            }
-
-            let _ = entity_store.save_player_entity(&player);
-            println!(
-                ">>> [XP D&D 5E] Concedido +{} XP para {} (Total: {} XP, Nível: {})",
-                xp_per_hero, player.name, new_xp, new_level
-            );
-        }
-
-        scene.xp_awarded = true;
-        scene.total_xp_awarded = total_xp;
-        (total_xp, xp_per_hero)
+        Self::grant_xp_to_party(scene, entity_store, total_xp)
     }
 
     /// Avança para o próximo jogador vivo na ordem de iniciativa, executando ataques reais e movimentação de todos os NPCs/inimigos entre eles
@@ -517,6 +674,60 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
 
             if scene.participants[idx].is_player {
                 scene.participants[idx].actions_budget.reset_turn();
+                scene.participants[idx].remove_condition("Dodging");
+                scene.participants[idx].remove_condition("Disengaging");
+                scene.participants[idx].remove_condition("BonusSpellCast");
+                scene.participants[idx].remove_condition("SneakUsedThisTurn");
+                scene.participants[idx].remove_condition("ShieldSpell");
+                scene.participants[idx].remove_condition("Surprised");
+
+                if scene.participants[idx].current_hp == 0
+                    && !scene.participants[idx].is_dead
+                    && !scene.participants[idx].has_condition("Stabilized")
+                {
+                    let roll = crate::dice::roll_die(20);
+                    let p_name = scene.participants[idx].name.clone();
+                    if roll == 20 {
+                        scene.participants[idx].current_hp = 1;
+                        scene.participants[idx].remove_condition("Unconscious");
+                        scene.participants[idx].clear_death_saves();
+                        combat_logs.push(format!(
+                            "✨ [DEATH SAVE] {} tirou 20 Natural e voltou à consciência com 1 PV!",
+                            p_name
+                        ));
+                    } else {
+                        let (mut succ, mut fail) = scene.participants[idx].death_save_counts();
+                        if roll == 1 {
+                            fail = fail.saturating_add(2);
+                        } else if roll >= 10 {
+                            succ = succ.saturating_add(1);
+                        } else {
+                            fail = fail.saturating_add(1);
+                        }
+                        if fail >= 3 {
+                            scene.participants[idx].is_dead = true;
+                            scene.participants[idx].set_death_save_counts(succ, 3);
+                            combat_logs.push(format!(
+                                "💀 [DEATH SAVE] {} rolou d20={} (3 falhas acumuladas) e faleceu!",
+                                p_name, roll
+                            ));
+                            continue;
+                        } else if succ >= 3 {
+                            scene.participants[idx].clear_death_saves();
+                            scene.participants[idx].add_condition("Stabilized");
+                            combat_logs.push(format!(
+                                "🩹 [DEATH SAVE] {} rolou d20={} (3 sucessos) e está estabilizado em 0 PV!",
+                                p_name, roll
+                            ));
+                        } else {
+                            scene.participants[idx].set_death_save_counts(succ, fail);
+                            combat_logs.push(format!(
+                                "🎲 [DEATH SAVE] {}: d20={} (Sucessos: {}/3, Falhas: {}/3)",
+                                p_name, roll, succ, fail
+                            ));
+                        }
+                    }
+                }
                 break;
             }
 
@@ -525,15 +736,47 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
                 continue;
             }
 
+            if scene.participants[idx].has_condition("Surprised") {
+                scene.participants[idx].remove_condition("Surprised");
+                combat_logs.push(format!(
+                    "⚡ [SURPRESA] {} estava surpreendido e perde seu 1º turno!",
+                    scene.participants[idx].name
+                ));
+                continue;
+            }
+            if scene.participants[idx].has_condition("Paralyzed")
+                || scene.participants[idx].has_condition("Stunned")
+                || scene.participants[idx].has_condition("Unconscious")
+                || scene.participants[idx].has_condition("Incapacitated")
+            {
+                combat_logs.push(format!(
+                    "💫 [INCAPACITADO] {} está incapacitado e não pode agir neste turno.",
+                    scene.participants[idx].name
+                ));
+                continue;
+            }
+
             let is_hostile = scene.participants[idx].is_hostile;
             let npc_id = scene.participants[idx].id.clone();
             let npc_name = scene.participants[idx].name.clone();
-            let (npc_x, npc_y) = scene.participants[idx].position.unwrap_or((45, 20));
+            let (npc_x, npc_y) = scene.participants[idx].position.unwrap_or((45.0, 20.0));
+            let npc_disadv = scene.participants[idx].has_condition("Blinded")
+                || scene.participants[idx].has_condition("Poisoned")
+                || scene.participants[idx].has_condition("Frightened")
+                || scene.participants[idx].has_condition("Prone")
+                || scene.participants[idx].has_condition("Restrained");
 
             if is_hostile {
                 // Alvo Inteligente: ataca qualquer combatente da comitiva (jogadores ou aliados)
                 // Evita "Focus Fire" irrealista distribuindo alvos entre a linha de frente
-                let mut candidates: Vec<(usize, i32)> = scene
+                let any_visible = scene.participants.iter().enumerate().any(|(i, p)| {
+                    i != idx
+                        && (p.is_player || !p.is_hostile)
+                        && !p.is_dead
+                        && p.current_hp > 0
+                        && !p.has_condition("Hidden")
+                });
+                let mut candidates: Vec<(usize, f64)> = scene
                     .participants
                     .iter()
                     .enumerate()
@@ -542,37 +785,42 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
                             && (p.is_player || !p.is_hostile)
                             && !p.is_dead
                             && p.current_hp > 0
+                            && (!any_visible || !p.has_condition("Hidden"))
                     })
                     .map(|(i, p)| {
-                        let (px, py) = p.position.unwrap_or((10, 20));
+                        let (px, py) = p.position.unwrap_or((10.0, 20.0));
                         let dx = px - npc_x;
                         let dy = py - npc_y;
                         let dist_sq = dx * dx + dy * dy;
                         let times_targeted = targeted_this_round.get(&i).copied().unwrap_or(0);
-                        let is_melee = dist_sq <= 36; // <= 6ft (engajado corpo-a-corpo)
+                        let is_melee = dist_sq <= 36.0; // <= 6ft (engajado corpo-a-corpo)
                         let focus_penalty = if is_melee {
-                            times_targeted as i32 * 60
+                            times_targeted as f64 * 60.0
                         } else {
-                            times_targeted as i32 * 200
+                            times_targeted as f64 * 200.0
                         };
                         (i, dist_sq + focus_penalty)
                     })
                     .collect();
 
-                candidates.sort_by_key(|(_, score)| *score);
+                candidates.sort_by(|(_, score_a), (_, score_b)| {
+                    score_a.partial_cmp(score_b).unwrap_or(std::cmp::Ordering::Equal)
+                });
                 let target_idx_opt = candidates.first().map(|(i, _)| *i);
 
                 if let Some(target_idx) = target_idx_opt {
                     *targeted_this_round.entry(target_idx).or_insert(0) += 1;
-                    let (px, py) = scene.participants[target_idx].position.unwrap_or((10, 20));
-                    let dx = (px - npc_x) as f64;
-                    let dy = (py - npc_y) as f64;
+                    let (px, py) = scene.participants[target_idx].position.unwrap_or((10.0, 20.0));
+                    let dx = px - npc_x;
+                    let dy = py - npc_y;
                     let dist = (dx * dx + dy * dy).sqrt();
-                    let (new_x, new_y) = if dist > 5.0 {
+                    let npc_cant_move = scene.participants[idx].has_condition("Grappled")
+                        || scene.participants[idx].has_condition("Restrained");
+                    let (new_x, new_y) = if dist > 5.0 && !npc_cant_move {
                         let step = 12.0_f64.min(dist - 5.0);
                         (
-                            ((npc_x as f64 + (dx / dist) * step).round() as i32).clamp(2, 58),
-                            ((npc_y as f64 + (dy / dist) * step).round() as i32).clamp(2, 38),
+                            ((npc_x + (dx / dist) * step).clamp(2.0, 58.0) * 10.0).round() / 10.0,
+                            ((npc_y + (dy / dist) * step).clamp(2.0, 38.0) * 10.0).round() / 10.0,
                         )
                     } else {
                         (npc_x, npc_y)
@@ -586,40 +834,92 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
                         || npc_name.to_lowercase().contains("cao")
                         || npc_name.to_lowercase().contains("kobold");
 
-                    let d20: i32 = rng.gen_range(1..=20);
+                    let target_is_dodging = scene.participants[target_idx].has_condition("Dodging");
+                    let target_is_raging = scene.participants[target_idx].has_condition("Raging");
+                    let target_has_shield = scene.participants[target_idx].has_condition("ShieldSpell");
+                    let target_paralyzed = scene.participants[target_idx].has_condition("Paralyzed")
+                        || scene.participants[target_idx].has_condition("Unconscious");
+                    let target_grants_adv = target_paralyzed
+                        || scene.participants[target_idx].has_condition("Blinded")
+                        || scene.participants[target_idx].has_condition("Stunned")
+                        || scene.participants[target_idx].has_condition("Restrained")
+                        || scene.participants[target_idx].has_condition("Prone");
+
+                    let final_npc_mode = crate::rules::checks::resolve_check_mode(
+                        crate::dice::DiceMode::Normal,
+                        target_grants_adv,
+                        target_is_dodging || npc_disadv,
+                    );
+
+                    let d20: i32 = match final_npc_mode {
+                        crate::dice::DiceMode::Advantage => {
+                            crate::dice::roll_die(20).max(crate::dice::roll_die(20))
+                        }
+                        crate::dice::DiceMode::Disadvantage => {
+                            crate::dice::roll_die(20).min(crate::dice::roll_die(20))
+                        }
+                        crate::dice::DiceMode::Normal => crate::dice::roll_die(20),
+                    };
                     let atk_bonus: i32 = if is_batedor_or_minion { 3 } else { 4 };
                     let total = d20 + atk_bonus;
-                    let is_crit = d20 == 20;
-                    let target_ac = scene.participants[target_idx].armor_class.max(10);
+                    let target_ac = scene.participants[target_idx].armor_class.max(10)
+                        + if target_has_shield { 5 } else { 0 };
+                    let mut is_crit = d20 == 20;
                     let is_hit = d20 != 1 && (is_crit || total >= target_ac);
+                    let final_dist = ((px - new_x).powi(2) + (py - new_y).powi(2)).sqrt();
+                    if is_hit && target_paralyzed && final_dist <= 6.5 {
+                        is_crit = true;
+                    }
 
-                    // Balanceamento D&D 5e: batedores/lacaios causam 1d4+1 (média 3.5); normais 1d6+1 (média 4.5)
-                    let dmg = if is_hit {
+                    // Balanceamento D&D 5e: batedores/lacaios causam 1d4+1; normais 1d6+1
+                    let raw_dmg = if is_hit {
                         if is_batedor_or_minion {
                             let dice = if is_crit {
-                                rng.gen_range(1..=4) + rng.gen_range(1..=4)
+                                crate::dice::roll_die(4) + crate::dice::roll_die(4)
                             } else {
-                                rng.gen_range(1..=4)
+                                crate::dice::roll_die(4)
                             };
                             (dice + 1).max(1)
                         } else {
                             let dice = if is_crit {
-                                rng.gen_range(1..=6) + rng.gen_range(1..=6)
+                                crate::dice::roll_die(6) + crate::dice::roll_die(6)
                             } else {
-                                rng.gen_range(1..=6)
+                                crate::dice::roll_die(6)
                             };
                             (dice + 1).max(1)
                         }
                     } else {
                         0
                     };
+                    let dmg = if is_hit && target_is_raging {
+                        (raw_dmg / 2).max(1)
+                    } else {
+                        raw_dmg
+                    };
 
                     let target_player = &mut scene.participants[target_idx];
+                    let mut conc_lost_note = String::new();
                     if is_hit {
-                        target_player.current_hp = (target_player.current_hp - dmg).max(0);
-                        if target_player.current_hp <= 0 {
+                        let prev_hp = target_player.current_hp;
+                        let max_hp = target_player.max_hp.max(12);
+                        let (_temp_abs, hp_dmg) = target_player.apply_damage_with_temp_hp(dmg);
+                        if hp_dmg > 0 {
+                            if let Some(conc_spell) = target_player.get_concentration() {
+                                let dc = (hp_dmg / 2).max(10);
+                                let con_roll = crate::dice::roll_die(20) + 2;
+                                if con_roll < dc {
+                                    target_player.clear_concentration();
+                                    conc_lost_note = format!(" [Concentração em {} perdida! ({} vs CD {})]", conc_spell, con_roll, dc);
+                                }
+                            }
+                        }
+                        if target_player.current_hp <= 0 && hp_dmg > 0 {
                             target_player.current_hp = 0;
-                            target_player.is_dead = true;
+                            if target_player.is_player && (hp_dmg - prev_hp) < max_hp {
+                                target_player.add_condition("Unconscious");
+                            } else {
+                                target_player.is_dead = true;
+                            }
                         }
                     }
 
@@ -632,15 +932,22 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
                         Self::sync_player_hp_to_store(entity_store, &t_id, &t_name, t_cur_hp);
                     }
 
+                    let rage_note = if is_hit && target_is_raging {
+                        " [Resistido pela Fúria]"
+                    } else {
+                        ""
+                    };
+                    let dodge_note = if target_is_dodging { " [Esquiva]" } else { "" };
+
                     let log_line = if is_hit {
                         format!(
-                            "⚔️ [ATAQUE INIMIGO] {} avançou para ({}ft, {}ft) e atacou {}: d20={}+{} ({}) vs CA {} => ACERTO (-{} PV, restam {}/{} PV)",
-                            npc_name, new_x, new_y, t_name, d20, atk_bonus, total, target_ac, dmg, t_cur_hp, t_max_hp
+                            "⚔️ [ATAQUE INIMIGO] {} avançou para ({}ft, {}ft) e atacou {}{}: d20={}+{} ({}) vs CA {} => ACERTO (-{} PV{}, restam {}/{} PV){}",
+                            npc_name, new_x, new_y, t_name, dodge_note, d20, atk_bonus, total, target_ac, dmg, rage_note, t_cur_hp, t_max_hp, conc_lost_note
                         )
                     } else {
                         format!(
-                            "⚔️ [ATAQUE INIMIGO] {} avançou para ({}ft, {}ft) e atacou {}: d20={}+{} ({}) vs CA {} => ERROU! (restam {}/{} PV)",
-                            npc_name, new_x, new_y, t_name, d20, atk_bonus, total, target_ac, t_cur_hp, t_max_hp
+                            "⚔️ [ATAQUE INIMIGO] {} avançou para ({}ft, {}ft) e atacou {}{}: d20={}+{} ({}) vs CA {} => ERROU! (restam {}/{} PV)",
+                            npc_name, new_x, new_y, t_name, dodge_note, d20, atk_bonus, total, target_ac, t_cur_hp, t_max_hp
                         )
                     };
 
@@ -664,30 +971,40 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
                     }));
                 }
             } else {
-                // NPC Aliado (!is_hostile): ataca um inimigo hostil vivo se houver
+                // NPC Aliado (somente papel Aliado, não civis/neutros): ataca um inimigo hostil vivo se houver
+                let is_combat_ally = scene.participants[idx]
+                    .token_role
+                    .as_deref()
+                    .map(|r| r.eq_ignore_ascii_case("Aliado"))
+                    .unwrap_or(false)
+                    || crate::api::helpers::is_ally_npc_name(&npc_name);
+                if !is_combat_ally {
+                    continue;
+                }
                 let enemy_idx_opt = scene
                     .participants
                     .iter()
                     .enumerate()
                     .filter(|(_, p)| !p.is_player && p.is_hostile && !p.is_dead && p.current_hp > 0)
-                    .min_by_key(|(_, p)| {
-                        let (ex, ey) = p.position.unwrap_or((45, 20));
-                        let dx = ex - npc_x;
-                        let dy = ey - npc_y;
-                        dx * dx + dy * dy
+                    .min_by(|(_, a), (_, b)| {
+                        let (ax, ay) = a.position.unwrap_or((45.0, 20.0));
+                        let (bx, by) = b.position.unwrap_or((45.0, 20.0));
+                        let da = (ax - npc_x).powi(2) + (ay - npc_y).powi(2);
+                        let db = (bx - npc_x).powi(2) + (by - npc_y).powi(2);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .map(|(i, _)| i);
 
                 if let Some(enemy_idx) = enemy_idx_opt {
-                    let (ex, ey) = scene.participants[enemy_idx].position.unwrap_or((45, 20));
-                    let dx = (ex - npc_x) as f64;
-                    let dy = (ey - npc_y) as f64;
+                    let (ex, ey) = scene.participants[enemy_idx].position.unwrap_or((45.0, 20.0));
+                    let dx = ex - npc_x;
+                    let dy = ey - npc_y;
                     let dist = (dx * dx + dy * dy).sqrt();
                     let (new_x, new_y) = if dist > 10.0 {
                         let step = 10.0_f64.min(dist - 5.0);
                         (
-                            ((npc_x as f64 + (dx / dist) * step).round() as i32).clamp(2, 58),
-                            ((npc_y as f64 + (dy / dist) * step).round() as i32).clamp(2, 38),
+                            ((npc_x + (dx / dist) * step).clamp(2.0, 58.0) * 10.0).round() / 10.0,
+                            ((npc_y + (dy / dist) * step).clamp(2.0, 38.0) * 10.0).round() / 10.0,
                         )
                     } else {
                         (npc_x, npc_y)
@@ -725,7 +1042,7 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
                     let e_id = enemy_p.id.clone();
                     let e_name = enemy_p.name.clone();
                     let e_cur_hp = enemy_p.current_hp;
-                    let e_max_hp = enemy_p.max_hp.max(12);
+                    let e_max_hp = enemy_p.max_hp.max(1);
                     let e_dead = enemy_p.is_dead;
 
                     if is_hit {
@@ -772,7 +1089,6 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
 
                     if Self::check_and_apply_combat_victory(scene) {
                         victory_achieved = true;
-                        Self::award_combat_xp(scene, entity_store);
                     }
                 }
             }
@@ -793,8 +1109,148 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
         state: &mut CampaignState,
         entity_store: &EntityStore,
     ) -> Result<EnvironmentTurnOutput, Box<dyn Error>> {
+        self.process_turn_with_locale(
+            scene,
+            actor_id,
+            actor_name,
+            via_type,
+            player_input,
+            action_id,
+            state,
+            entity_store,
+            None,
+        )
+        .await
+    }
+
+    /// Detecta intenção explícita de ataque por palavra-chave ou action_id do Cockpit
+    pub fn has_explicit_attack_intent(action_id: Option<&str>, player_input: &str) -> bool {
+        let aid = action_id.unwrap_or("").to_lowercase();
+        if aid.contains("attack")
+            || aid.contains("strike")
+            || aid.contains("smite")
+            || aid.contains("javelin")
+            || aid.contains("greataxe")
+            || aid.contains("reckless")
+            || aid.contains("cantrip")
+            || aid.contains("spell")
+            || aid.contains("fire_bolt")
+            || aid.contains("magic_missile")
+            || aid.contains("sacred_flame")
+            || aid.contains("eldritch")
+            || aid.contains("chromatic")
+        {
+            return true;
+        }
+        let lower = player_input.to_lowercase();
+        lower.contains("ataco")
+            || lower.contains("ataque")
+            || lower.contains("atacar")
+            || lower.contains("golpe")
+            || lower.contains("golpeio")
+            || lower.contains("disparo")
+            || lower.contains("espada")
+            || lower.contains("machado")
+            || lower.contains("azagaia")
+            || lower.contains("adaga")
+            || lower.contains("martelo")
+            || lower.contains("arco")
+            || lower.contains("rapier")
+            || lower.contains("rapieira")
+            || lower.contains("arremesso")
+            || lower.contains("raio de fogo")
+            || lower.contains("rajada mística")
+            || lower.contains("mísseis mágicos")
+            || lower.contains("chama sagrada")
+            || lower.contains("produzir chama")
+            || lower.contains("orbe cromático")
+            || lower.contains("zombaria perversa")
+    }
+
+    /// Determina se a ação solicitada consome Ação Bônus (em vez de Ação Principal)
+    pub fn is_bonus_action_intent(
+        action_id: Option<&str>,
+        player_input: &str,
+        scene: &LivingScene,
+    ) -> bool {
+        let act_id_lower = action_id.unwrap_or("").to_lowercase();
+        let is_scen_bonus = action_id
+            .and_then(|aid| {
+                scene.scenario_options.iter().find(|opt| {
+                    opt["id"].as_str().map(|id| id == aid).unwrap_or(false)
+                })
+            })
+            .and_then(|opt| opt["actionCost"].as_str())
+            .map(|cost| cost == "bonus_action")
+            .unwrap_or(false);
+
+        if is_scen_bonus
+            || act_id_lower.contains("bonus")
+            || act_id_lower == "scen_opt_3"
+            || act_id_lower.contains("fortify")
+            || act_id_lower.contains("cunning")
+            || act_id_lower.contains("rage")
+            || act_id_lower.contains("second_wind")
+            || act_id_lower.contains("healing_word")
+            || act_id_lower.contains("offhand")
+        {
+            return true;
+        }
+
+        // Texto livre só cai em Ação Bônus se não contiver verbo explícito de ataque principal
+        let input_lower = player_input.to_lowercase();
+        let explicit_attack = Self::has_explicit_attack_intent(None, player_input);
+        if input_lower.contains("ação bônus")
+            || input_lower.contains("acao bonus")
+            || input_lower.contains("palavra curativa")
+            || input_lower.contains("retomar o fôlego")
+            || input_lower.contains("retomar o folego")
+            || input_lower.contains("mão secundária")
+            || input_lower.contains("mao secundaria")
+        {
+            return true;
+        }
+
+        !explicit_attack
+            && (input_lower.contains("astúcia")
+                || input_lower.contains("astucia")
+                || input_lower.contains("ativar fúria")
+                || input_lower.contains("ativar furia")
+                || input_lower.contains("entro em fúria")
+                || input_lower.contains("entro em furia")
+                || input_lower.contains("escudo arcano"))
+    }
+
+    /// Executa o turno do jogador dentro da Cena Viva com instrução explícita de idioma (`locale`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn process_turn_with_locale(
+        &self,
+        scene: &mut LivingScene,
+        actor_id: &str,
+        actor_name: &str,
+        via_type: &str,
+        player_input: &str,
+        action_id: Option<&str>,
+        state: &mut CampaignState,
+        entity_store: &EntityStore,
+        locale: Option<&str>,
+    ) -> Result<EnvironmentTurnOutput, Box<dyn Error>> {
+        let lang_instruction = crate::llm::locale_instruction(locale);
         // 1. Coleta contexto das entidades do mundo presentes na cena e seus modificadores contra o ator
         let world_entities = entity_store.list_world_entities().unwrap_or_default();
+        let dead_names_lower: std::collections::HashSet<String> = scene
+            .participants
+            .iter()
+            .filter(|p| p.is_dead || p.current_hp <= 0)
+            .map(|p| p.name.to_lowercase())
+            .collect();
+        let dead_participants_names: Vec<String> = scene
+            .participants
+            .iter()
+            .filter(|p| p.is_dead || p.current_hp <= 0)
+            .map(|p| format!("{} [MORTO / ABATIDO — NÃO PODE FALAR OU AGIR]", p.name))
+            .collect();
+
         let mut entity_contexts = Vec::new();
 
         for ent in &world_entities {
@@ -806,11 +1262,14 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
                 .take(2)
                 .map(|m| format!("[Evento {}]: {}", m.source_event_id, m.psychological_impact))
                 .collect();
+            let is_dead_ent = dead_names_lower.contains(&ent.name.to_lowercase())
+                || ent.dnd_stats.as_ref().map(|d| d.current_hp <= 0).unwrap_or(false);
 
             entity_contexts.push(json!({
                 "id": ent.id,
                 "name": ent.name,
                 "type": format!("{:?}", ent.entity_type),
+                "status": if is_dead_ent { "MORTO_OU_ABATIDO_PROIBIDO_AGIR_E_FALAR" } else { "VIVO" },
                 "dc_adjustment_vs_player": dc_adj,
                 "dice_mode_vs_player": dice_mode,
                 "recent_memories": recent_traumas,
@@ -832,51 +1291,24 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
         let campaign_premise = state
             .manifest
             .as_ref()
-            .map(|m| m.premise.as_str())
-            .unwrap_or("");
+            .map(|m| m.premise.clone())
+            .unwrap_or_default();
         let current_act_synopsis = state
             .manifest
             .as_ref()
             .and_then(|m| m.hidden_skeleton.current_act())
-            .map(|a| a.synopsis.as_str())
-            .unwrap_or("");
+            .map(|a| a.synopsis.clone())
+            .unwrap_or_default();
 
-        // 2. Identifica custo da ação (Ação Principal vs Ação Bônus vs Disparada) e atualiza o orçamento do jogador
+        // 2. Identifica custo e intenção determinística da ação ANTES de chamar o LLM
         let act_id_lower = action_id.unwrap_or("").to_lowercase();
         let input_lower = player_input.to_lowercase();
-
-        let is_scen_bonus = action_id
-            .and_then(|aid| {
-                scene.scenario_options.iter().find(|opt| {
-                    opt["id"].as_str().map(|id| id == aid).unwrap_or(false)
-                })
-            })
-            .and_then(|opt| opt["actionCost"].as_str())
-            .map(|cost| cost == "bonus_action")
-            .unwrap_or(false);
-
-        let is_bonus_action = is_scen_bonus
-            || act_id_lower.contains("bonus")
-            || act_id_lower == "scen_opt_3"
-            || act_id_lower.contains("fortify")
-            || act_id_lower.contains("cunning")
-            || act_id_lower.contains("rage")
-            || act_id_lower.contains("second_wind")
-            || act_id_lower.contains("healing_word")
-            || input_lower.contains("ação bônus")
-            || input_lower.contains("acao bonus")
-            || input_lower.contains("astúcia")
-            || input_lower.contains("astucia")
-            || input_lower.contains("fúria")
-            || input_lower.contains("furia")
-            || input_lower.contains("palavra curativa")
-            || input_lower.contains("retomar o fôlego")
-            || input_lower.contains("retomar o folego");
+        let is_bonus_action = Self::is_bonus_action_intent(action_id, player_input, scene);
 
         let is_dash = act_id_lower.contains("dash")
             || act_id_lower.contains("disparada")
             || input_lower.contains("disparada")
-            || input_lower.contains("dash");
+            || input_lower.contains("dash action");
 
         if let Some(actor_idx) = scene.participants.iter().position(|p| {
             p.id == actor_id || p.name.eq_ignore_ascii_case(actor_name)
@@ -889,21 +1321,572 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
                 p.actions_budget.action_used = true;
             }
             if is_dash {
-                p.actions_budget.movement_remaining_ft += 30;
+                let speed_gain = p.actions_budget.base_speed_ft.max(5);
+                p.actions_budget.movement_remaining_ft += speed_gain;
             }
+        }
+
+        let is_flee = act_id_lower.contains("flee")
+            || act_id_lower.contains("retreat")
+            || act_id_lower.contains("fugir")
+            || act_id_lower.contains("retirada")
+            || input_lower.contains("fugir")
+            || input_lower.contains("fuga")
+            || input_lower.contains("retirada tática")
+            || input_lower.contains("retirada tatica")
+            || input_lower.contains("recuar da batalha");
+
+        let is_potion = !is_flee
+            && (act_id_lower.contains("potion")
+                || input_lower.contains("poção de cura")
+                || input_lower.contains("pocao de cura")
+                || input_lower.contains("bebo poção")
+                || input_lower.contains("beber poção"));
+
+        let is_stabilize = !is_flee
+            && (act_id_lower.contains("stabilize")
+                || act_id_lower.contains("spare_the_dying")
+                || input_lower.contains("estabilizar")
+                || input_lower.contains("estabilizo")
+                || input_lower.contains("spare the dying"));
+
+        let is_short_rest = !is_flee
+            && (act_id_lower.contains("short_rest") || input_lower.contains("descanso curto"));
+        let is_long_rest = !is_flee
+            && (act_id_lower.contains("long_rest") || input_lower.contains("descanso longo"));
+
+        let is_grapple = !is_flee
+            && (act_id_lower.contains("grapple")
+                || input_lower.contains("agarrar")
+                || input_lower.contains("agarro"));
+        let is_shove = !is_flee
+            && (act_id_lower.contains("shove")
+                || input_lower.contains("empurrar")
+                || input_lower.contains("empurro")
+                || input_lower.contains("derrubo"));
+
+        let is_heal = !is_flee
+            && !is_potion
+            && !is_stabilize
+            && (act_id_lower.contains("heal")
+                || act_id_lower.contains("cure")
+                || act_id_lower.contains("second_wind")
+                || input_lower.contains("curar ferimentos")
+                || input_lower.contains("palavra curativa")
+                || input_lower.contains("retomar o fôlego")
+                || input_lower.contains("retomar o folego")
+                || input_lower.contains("imposição das mãos")
+                || input_lower.contains("imposicao das maos"));
+
+        let explicit_attack = Self::has_explicit_attack_intent(action_id, player_input);
+
+        let is_rage = !explicit_attack
+            && (act_id_lower.contains("rage")
+                || act_id_lower.contains("furia")
+                || input_lower.contains("fúria")
+                || input_lower.contains("furia"));
+
+        let is_dodge = act_id_lower.contains("dodge")
+            || (!explicit_attack && input_lower.contains("esquiv"));
+
+        let is_disengage = act_id_lower.contains("disengage")
+            || (!explicit_attack && input_lower.contains("desengaj"));
+
+        let is_shield_spell = act_id_lower.contains("shield_spell")
+            || act_id_lower == "shield"
+            || (!explicit_attack && input_lower.contains("escudo arcano"));
+
+        let is_hide = !explicit_attack
+            && !is_flee
+            && !is_disengage
+            && (act_id_lower.contains("hide")
+                || act_id_lower.contains("stealth")
+                || input_lower.contains("esconder")
+                || input_lower.contains("furtiv"));
+
+        let is_help = act_id_lower.contains("help")
+            || (!explicit_attack && input_lower.contains("ajudar aliado"));
+
+        let is_buff_only = is_rage
+            || is_dodge
+            || is_disengage
+            || is_help
+            || is_shield_spell
+            || (!explicit_attack
+                && (input_lower.contains("bênção")
+                    || input_lower.contains("bencao")
+                    || input_lower.contains("escudo da fé")
+                    || input_lower.contains("escudo da fe")));
+
+        let is_aoe_spell = !is_heal
+            && !is_buff_only
+            && (act_id_lower.contains("fireball")
+                || act_id_lower.contains("burning_hands")
+                || input_lower.contains("bola de fogo")
+                || input_lower.contains("mãos flamejantes")
+                || input_lower.contains("maos flamejantes"));
+
+        let is_spell_attack = !is_heal
+            && !is_aoe_spell
+            && !is_buff_only
+            && !is_hide
+            && (act_id_lower.contains("spell")
+                || act_id_lower.contains("cantrip")
+                || act_id_lower.contains("fire_bolt")
+                || act_id_lower.contains("magic_missile")
+                || act_id_lower.contains("sacred_flame")
+                || act_id_lower.contains("produce_flame")
+                || act_id_lower.contains("vicious_mockery")
+                || act_id_lower.contains("eldritch")
+                || act_id_lower.contains("chromatic")
+                || input_lower.contains("conjurar")
+                || input_lower.contains("mísseis")
+                || input_lower.contains("misseis")
+                || input_lower.contains("raio de fogo")
+                || input_lower.contains("raio arcano")
+                || input_lower.contains("rajada mística")
+                || input_lower.contains("rajada mistica")
+                || input_lower.contains("chama sagrada")
+                || input_lower.contains("produzir chama")
+                || input_lower.contains("orbe cromático")
+                || input_lower.contains("orbe cromatico")
+                || input_lower.contains("zombaria perversa"));
+
+        let is_offhand = act_id_lower.contains("offhand")
+            || input_lower.contains("duas armas")
+            || input_lower.contains("mão secundária")
+            || input_lower.contains("mao secundaria");
+
+        let pre_is_attack = !is_flee
+            && !is_heal
+            && !is_potion
+            && !is_stabilize
+            && !is_short_rest
+            && !is_long_rest
+            && !is_grapple
+            && !is_shove
+            && !is_aoe_spell
+            && !is_buff_only
+            && !is_hide
+            && !is_dash
+            && (is_spell_attack
+                || is_offhand
+                || explicit_attack
+                || (via_type == "via1"
+                    && (input_lower.contains("lança") || input_lower.contains("punho"))));
+
+        // Resolve mecanicamente ANTES do LLM quando a intenção é determinística, para a narração bater 100% com os dados!
+        let mut pre_resolved_rules: Option<Value> = None;
+        let mut pre_resolved_intent: Option<Value> = None;
+        let mut pre_mechanical_suffix: Option<String> = None;
+        let mut fled_successfully = false;
+
+        if is_flee {
+            let dc = 12;
+            let flee_payload = json!({
+                "action": "skill_check",
+                "skill": "Athletics",
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "dc": dc
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &flee_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let d20 = resolved["d20_roll"].as_i64().unwrap_or(10) as i32;
+            let mod_val = resolved["modifier"].as_i64().unwrap_or(3) as i32;
+            let total = resolved["total"].as_i64().unwrap_or(13) as i32;
+            let is_success = resolved["is_success"].as_bool().unwrap_or(total >= dc);
+            if is_success {
+                scene.in_combat = false;
+                fled_successfully = true;
+                pre_mechanical_suffix = Some(format!(
+                    "\n\n🏃 **[RETIRADA TÁTICA BEM-SUCEDIDA! Teste de Destreza/Atletismo: d20={}+{} ({}) vs CD {} => SUCESSO! O grupo rompe o engajamento e recua em segurança!]**",
+                    d20, mod_val, total, dc
+                ));
+            } else {
+                pre_mechanical_suffix = Some(format!(
+                    "\n\n⚠️ **[FALHA NA RETIRADA TÁTICA! Teste de Destreza/Atletismo: d20={}+{} ({}) vs CD {} => FALHA! Os inimigos cortam a rota de fuga e o combate continua!]**",
+                    d20, mod_val, total, dc
+                ));
+            }
+            pre_resolved_intent = Some(json!({
+                "action": "flee",
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "skill": "Athletics",
+                "dc": dc
+            }));
+            pre_resolved_rules = Some(json!({
+                "status": "success",
+                "action": "flee",
+                "actor": actor_name,
+                "skill": "Athletics",
+                "d20_roll": d20,
+                "modifier": mod_val,
+                "total": total,
+                "dc": dc,
+                "is_success": is_success,
+                "combat_ended": is_success
+            }));
+        } else if is_hide {
+            let dc = 12;
+            let hide_payload = json!({
+                "action": "skill_check",
+                "skill": "Stealth",
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "dc": dc
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &hide_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let d20 = resolved["d20_roll"].as_i64().unwrap_or(10) as i32;
+            let mod_val = resolved["modifier"].as_i64().unwrap_or(2) as i32;
+            let total = resolved["total"].as_i64().unwrap_or(12) as i32;
+            let is_success = resolved["is_success"].as_bool().unwrap_or(total >= dc);
+            if is_success {
+                if let Some(actor_p) = scene
+                    .participants
+                    .iter_mut()
+                    .find(|p| p.id == actor_id || p.name.eq_ignore_ascii_case(actor_name))
+                {
+                    actor_p.add_condition("Hidden");
+                }
+                pre_mechanical_suffix = Some(format!(
+                    "🕵️ [D&D 5e Furtividade (Stealth): d20={}+{} ({}) vs CD {} => SUCESSO! Você está Oculto (Hidden) — seu próximo ataque terá Vantagem!]",
+                    d20, mod_val, total, dc
+                ));
+            } else {
+                pre_mechanical_suffix = Some(format!(
+                    "👁️ [D&D 5e Furtividade (Stealth): d20={}+{} ({}) vs CD {} => FALHA! Os inimigos notam sua movimentação.]",
+                    d20, mod_val, total, dc
+                ));
+            }
+            pre_resolved_intent = Some(hide_payload);
+            pre_resolved_rules = Some(resolved);
+        } else if is_dash {
+            let dash_speed = scene
+                .participants
+                .iter()
+                .find(|p| p.id == actor_id || p.name.eq_ignore_ascii_case(actor_name))
+                .map(|p| p.actions_budget.base_speed_ft.max(5))
+                .unwrap_or(30);
+            pre_mechanical_suffix = Some(format!(
+                "💨 [D&D 5e Disparada (Dash): +{} ft de deslocamento adicionados neste turno!]",
+                dash_speed
+            ));
+            pre_resolved_intent = Some(json!({
+                "action": "dash",
+                "actor": actor_name,
+                "actor_id": actor_id,
+            }));
+            pre_resolved_rules = Some(json!({
+                "status": "success",
+                "action": "dash",
+                "actor": actor_name,
+                "bonus_speed_ft": dash_speed,
+                "is_success": true
+            }));
+        } else if is_potion {
+            let potion_payload = json!({
+                "action": "potion",
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "target": actor_name
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &potion_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let heal_amount = resolved["heal_amount"].as_i64().unwrap_or(7) as i32;
+            let new_hp = resolved["target_hp_remaining"].as_i64().unwrap_or(12) as i32;
+            let max_hp = resolved["target_max_hp"].as_i64().unwrap_or(12) as i32;
+            Self::sync_player_hp_to_store(entity_store, actor_id, actor_name, new_hp);
+            pre_mechanical_suffix = Some(format!(
+                "[🧪 D&D 5e Poção de Cura (2d4+2): +{} PV => {}/{} PV]",
+                heal_amount, new_hp, max_hp
+            ));
+            pre_resolved_intent = Some(potion_payload);
+            pre_resolved_rules = Some(resolved);
+        } else if is_stabilize {
+            let stab_payload = json!({
+                "action": "stabilize",
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "action_id": action_id,
+                "target": player_input
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &stab_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let ok = resolved["is_success"].as_bool().unwrap_or(false);
+            let tgt = resolved["target"].as_str().unwrap_or("Aliado");
+            let total = resolved["total"].as_i64().unwrap_or(10);
+            pre_mechanical_suffix = Some(if ok {
+                format!("[🩹 D&D 5e Estabilizar ({}): {} está estabilizado em 0 PV!]", total, tgt)
+            } else {
+                format!("[⚠️ D&D 5e Medicina (Rolagem {} vs CD 10): FALHA ao estabilizar {}!]", total, tgt)
+            });
+            pre_resolved_intent = Some(stab_payload);
+            pre_resolved_rules = Some(resolved);
+        } else if is_short_rest || is_long_rest {
+            let kind = if is_long_rest { "long_rest" } else { "short_rest" };
+            let rest_payload = json!({
+                "action": kind,
+                "actor": actor_name,
+                "actor_id": actor_id
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &rest_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let msg = resolved["message"].as_str().unwrap_or("Descanso concluído.");
+            pre_mechanical_suffix = Some(format!("[🏕️ D&D 5e {}]", msg));
+            pre_resolved_intent = Some(rest_payload);
+            pre_resolved_rules = Some(resolved);
+        } else if is_grapple || is_shove {
+            let kind = if is_grapple { "grapple" } else { "shove" };
+            let man_payload = json!({
+                "action": kind,
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "target": player_input
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &man_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let ok = resolved["is_success"].as_bool().unwrap_or(false);
+            let tgt = resolved["target"].as_str().unwrap_or("Inimigo");
+            let tot = resolved["total"].as_i64().unwrap_or(12);
+            let dc = resolved["dc"].as_i64().unwrap_or(11);
+            let label = if is_grapple { "Agarrar (Grappled)" } else { "Empurrar (Prone)" };
+            pre_mechanical_suffix = Some(if ok {
+                format!("[🤼 D&D 5e {}: Atletismo {} vs {} => SUCESSO em {}!]", label, tot, dc, tgt)
+            } else {
+                format!("[🤼 D&D 5e {}: Atletismo {} vs {} => FALHA contra {}!]", label, tot, dc, tgt)
+            });
+            pre_resolved_intent = Some(man_payload);
+            pre_resolved_rules = Some(resolved);
+        } else if is_aoe_spell {
+            let aoe_payload = json!({
+                "action": "aoe_spell",
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "action_id": action_id,
+                "spell": player_input
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &aoe_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let spell_name = resolved["spell"].as_str().unwrap_or("Magia em Área");
+            let dc = resolved["dc"].as_i64().unwrap_or(13);
+            let raw_dmg = resolved["raw_damage"].as_i64().unwrap_or(12);
+            let count = resolved["targets"].as_array().map(|a| a.len()).unwrap_or(0);
+            pre_mechanical_suffix = Some(format!(
+                "[💥 D&D 5e {} (Área, CD {} DES): Dano base {} PV em {} criatura(s) (metade no sucesso, fogo amigo ativo)]",
+                spell_name, dc, raw_dmg, count
+            ));
+            pre_resolved_intent = Some(aoe_payload);
+            pre_resolved_rules = Some(resolved);
+        } else if is_heal {
+            let heal_spell_name = if act_id_lower.contains("healing_word") || input_lower.contains("palavra curativa") {
+                "Palavra Curativa"
+            } else if act_id_lower.contains("second_wind") || input_lower.contains("retomar o fôlego") || input_lower.contains("retomar o folego") {
+                "Retomar o Fôlego"
+            } else if act_id_lower.contains("potion") || input_lower.contains("poção") || input_lower.contains("pocao") {
+                "Poção de Cura"
+            } else {
+                "Curar Ferimentos"
+            };
+            let heal_payload = json!({
+                "action": "heal",
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "spell": heal_spell_name,
+                "target": actor_name
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &heal_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let heal_amount = resolved["heal_amount"].as_i64().unwrap_or(7) as i32;
+            let new_hp = resolved["target_hp_remaining"].as_i64().unwrap_or(12) as i32;
+            let max_hp = resolved["target_max_hp"].as_i64().unwrap_or(12) as i32;
+            Self::sync_player_hp_to_store(entity_store, actor_id, actor_name, new_hp);
+            pre_mechanical_suffix = Some(format!(
+                "[💚 D&D 5e Cura ({}): +{} PV => {}/{} PV]",
+                heal_spell_name, heal_amount, new_hp, max_hp
+            ));
+            pre_resolved_intent = Some(heal_payload);
+            pre_resolved_rules = Some(resolved);
+        } else if is_buff_only {
+            if let Some(actor_p) = scene
+                .participants
+                .iter_mut()
+                .find(|p| p.id == actor_id || p.name.eq_ignore_ascii_case(actor_name))
+            {
+                if is_rage {
+                    actor_p.add_condition("Raging");
+                } else if is_dodge {
+                    actor_p.add_condition("Dodging");
+                } else if is_disengage {
+                    actor_p.add_condition("Disengaging");
+                } else if is_shield_spell {
+                    actor_p.add_condition("ShieldSpell");
+                }
+            }
+            if is_help {
+                if let Some(first_hostile) = scene
+                    .participants
+                    .iter_mut()
+                    .find(|p| !p.is_player && p.is_hostile && !p.is_dead && p.current_hp > 0)
+                {
+                    first_hostile.add_condition("Helped");
+                }
+            }
+            let buff_label = if is_rage {
+                "🔥 [D&D 5e Fúria Ativada (Ação Bônus): +2 de dano corpo a corpo com Força e resistência a dano cortante, perfurante e contundente por 1 minuto! Agora use sua Ação Principal para atacar!]"
+            } else if is_dodge {
+                "🛡️ [D&D 5e Esquiva Defensiva (Ação): Ataques contra você têm Desvantagem e você tem Vantagem em salvaguardas de Destreza até seu próximo turno.]"
+            } else if is_disengage {
+                "🏃 [D&D 5e Desengajar (Ação): Seu movimento pelo resto deste turno não provoca Ataques de Oportunidade!]"
+            } else if is_shield_spell {
+                "🔮 [D&D 5e Escudo Arcano (Shield): +5 na CA até o início do seu próximo turno e proteção contra Mísseis Mágicos!]"
+            } else if is_help {
+                "🤝 [D&D 5e Ajudar Aliado (Ação): O próximo ataque de um aliado contra o inimigo escolhido terá Vantagem (2d20, escolhe o maior)!]"
+            } else {
+                "✨ [D&D 5e Efeito Tático Aplicado com Sucesso!]"
+            };
+            let buff_action = if is_rage {
+                "rage"
+            } else if is_dodge {
+                "dodge"
+            } else if is_disengage {
+                "disengage"
+            } else if is_shield_spell {
+                "shield_spell"
+            } else if is_help {
+                "help"
+            } else {
+                "buff"
+            };
+            pre_mechanical_suffix = Some(buff_label.to_string());
+            pre_resolved_intent = Some(json!({
+                "action": buff_action,
+                "actor": actor_name,
+                "actor_id": actor_id,
+            }));
+            pre_resolved_rules = Some(json!({
+                "status": "success",
+                "action": buff_action,
+                "actor": actor_name,
+                "is_success": true
+            }));
+        } else if pre_is_attack
+            && scene
+                .participants
+                .iter()
+                .any(|p| !p.is_player && p.is_hostile && !p.is_dead && p.current_hp > 0)
+        {
+            let atk_payload = json!({
+                "action": "attack",
+                "actor": actor_name,
+                "actor_id": actor_id,
+                "target": player_input,
+                "action_id": action_id,
+                "is_spell": is_spell_attack,
+                "is_offhand": is_offhand
+            });
+            let resolved = RulesResolver::resolve_with_scene(
+                &atk_payload,
+                state,
+                Some(scene),
+                Some(entity_store),
+            );
+            let d20_roll = resolved["d20_roll"].as_i64().unwrap_or(10);
+            let modifier = resolved["modifier"].as_i64().unwrap_or(4);
+            let total_hit = resolved["total_to_hit"].as_i64().unwrap_or(14);
+            let target_ac = resolved["target_ac"].as_i64().unwrap_or(13);
+            let is_hit = resolved["is_hit"].as_bool().unwrap_or(false);
+            let is_crit = resolved["is_critical"].as_bool().unwrap_or(false);
+            let dmg = resolved["damage"].as_i64().unwrap_or(0);
+            let target_name = resolved["target"].as_str().unwrap_or("Inimigo");
+            let hp_rem = resolved["target_hp_remaining"].as_i64().unwrap_or(0);
+            let hp_max = resolved["target_max_hp"].as_i64().unwrap_or(1);
+            let killed = resolved["target_killed"].as_bool().unwrap_or(false);
+
+            let status_str = resolved["status"].as_str().unwrap_or("success");
+            let is_sacred_flame = act_id_lower.contains("sacred_flame") || input_lower.contains("chama sagrada");
+
+            pre_mechanical_suffix = Some(if status_str == "out_of_range" {
+                format!(
+                    "[📏 Alcance Insuficiente contra {}: {}]",
+                    target_name,
+                    resolved["message"].as_str().unwrap_or("Alvo fora de alcance.")
+                )
+            } else if is_sacred_flame {
+                if is_hit {
+                    let kill_label = if killed { " — 💀 INIMIGO ABATIDO!" } else { "" };
+                    format!(
+                        "[🔥 D&D 5e Chama Sagrada (Salvaguarda DES contra {}): Rolagem {} => FALHOU NO SAVE! Dano: -{} PV radiante (HP: {}/{}{})]",
+                        target_name, total_hit, dmg, hp_rem, hp_max, kill_label
+                    )
+                } else {
+                    format!(
+                        "[🛡️ D&D 5e Chama Sagrada (Salvaguarda DES contra {}): Rolagem {} => RESISTIU! 0 de dano (HP: {}/{})]",
+                        target_name, total_hit, hp_rem, hp_max
+                    )
+                }
+            } else if is_hit {
+                let hit_label = if is_crit { "ACERTO CRÍTICO" } else { "ACERTO" };
+                let kill_label = if killed { " — 💀 INIMIGO ABATIDO!" } else { "" };
+                format!(
+                    "[⚔️ D&D 5e Ataque contra {}: d20={}+{} ({}) vs CA {} => {}! Dano: -{} PV (HP: {}/{}{})]",
+                    target_name, d20_roll, modifier, total_hit, target_ac, hit_label, dmg, hp_rem, hp_max, kill_label
+                )
+            } else {
+                format!(
+                    "[🛡️ D&D 5e Ataque contra {}: d20={}+{} ({}) vs CA {} => ERROU! (HP: {}/{})]",
+                    target_name, d20_roll, modifier, total_hit, target_ac, hp_rem, hp_max
+                )
+            });
+            pre_resolved_intent = Some(atk_payload);
+            pre_resolved_rules = Some(resolved);
         }
 
         // 3. Prompt para o Agente de Ambiente (com fallback determinístico caso offline/erro)
         let system_instruction = "Você é o Agente de Ambiente para a Cena Viva de RPG D&D 5e (Gemini Flash-Lite). \
 Você joga PELO MUNDO e PELOS NPCs de forma empática, reativa e tática, estritamente fiel à PREMISSA e ao ATO ATUAL da história. Não há etapa de revisão editorial aqui; seja direto, imersivo e ágil. \
-DINÂMICA DE RODADA D&D 5E (AÇÃO DO JOGADOR + JOGADA DO AMBIENTE): \
-A cada turno do jogador, você DEVE obrigatoriamente: \
-1. Avaliar a ação do jogador e emitir intenção mecânica D&D 5e (se for teste, ataque ou magia). \
-2. FAZER A JOGADA ATIVA DO AMBIENTE OU DOS NPCs DA HISTÓRIA! O mundo NUNCA fica inerte: os monstros/antagonistas da trama atacam, se reposicionam, emboscam; os NPCs respondem verbalmente, fogem ou sacam armas; o ambiente reage. \
+REGRAS CRÍTICAS DE CONTINUIDADE E FIDELIDADE: \
+1. Se houver um RESULTADO MECÂNICO D&D 5e JÁ RESOLVIDO abaixo, sua narração DEVE respeitá-lo 100%: se foi ACERTO ou INIMIGO ABATIDO, NÃO descreva o alvo desviando ou escapando ileso; se foi FALHA/ERROU, NÃO descreva dano ou morte. \
+2. Qualquer participante marcado como MORTO / ABATIDO está morto/fora de combate e NUNCA pode falar, gesticular ou agir na cena. \
+3. A cada turno do jogador, descreva como a ação se desenrola e faça apenas os personagens VIVOS ou o ambiente reagirem. \
 Você DEVE responder APENAS com um JSON puro no seguinte formato:
 {
   \"player_resolution_text\": \"Descreva como a ação do jogador se desenrola no ambiente\",
-  \"environment_active_turn\": \"A JOGADA ATIVA DO AMBIENTE/NPCs: Descreva a ação ou fala dos inimigos/NPCs da história em resposta direta\",
+  \"environment_active_turn\": \"A JOGADA ATIVA DO AMBIENTE/NPCs VIVOS: Descreva a ação ou fala dos inimigos/NPCs vivos em resposta direta\",
   \"mechanical_intent\": {
     \"action\": \"skill_check\" | \"ability_check\" | \"attack\" | null,
     \"actor\": \"Nome do Jogador\",
@@ -927,12 +1910,17 @@ Você DEVE responder APENAS com um JSON puro no seguinte formato:
         let live_hostiles_names: Vec<String> = scene
             .participants
             .iter()
-            .filter(|p| !p.is_player && p.is_hostile && !p.is_dead)
+            .filter(|p| !p.is_player && p.is_hostile && !p.is_dead && p.current_hp > 0)
             .map(|p| format!("{} (HP: {}/{}, CA: {})", p.name, p.current_hp, p.max_hp, p.armor_class))
             .collect();
 
+        let pre_outcome_block = pre_mechanical_suffix
+            .as_deref()
+            .map(|s| format!("\n\nRESULTADO MECÂNICO D&D 5e JÁ RESOLVIDO NESTE TURNO:\n{}", s))
+            .unwrap_or_default();
+
         let prompt = format!(
-            "PREMISSA DA CAMPANHA:\n{}\nSINOPSE DO ATO ATUAL:\n{}\n\nCENA VIVA ATUAL:\nTítulo: {}\nLocal: {}\nRodada: {}\nEm Combate: {}\nInimigos Hostis Vivos: {:?}\nObjetivos:\n{}\n\nENTIDADES PRESENTES E MEMÓRIAS:\n{}\n\nAÇÃO DO JOGADOR:\nAtor: {} ({})\nVia Utilizada: {}\nID da Ação: {:?}\nDescrição/Fala: \"{}\"",
+            "PREMISSA DA CAMPANHA:\n{}\nSINOPSE DO ATO ATUAL:\n{}\n\nCENA VIVA ATUAL:\nTítulo: {}\nLocal: {}\nRodada: {}\nEm Combate: {}\nInimigos Hostis Vivos: {:?}\nParticipantes MORTOS / ABATIDOS (PROIBIDO falar ou agir): {:?}\nObjetivos:\n{}\n\nENTIDADES PRESENTES E MEMÓRIAS:\n{}\n\nAÇÃO DO JOGADOR:\nAtor: {} ({})\nVia Utilizada: {}\nID da Ação: {:?}\nDescrição/Fala: \"{}\"{}",
             campaign_premise,
             current_act_synopsis,
             scene.title,
@@ -940,16 +1928,26 @@ Você DEVE responder APENAS com um JSON puro no seguinte formato:
             scene.round_number,
             scene.in_combat,
             live_hostiles_names,
+            dead_participants_names,
             serde_json::to_string_pretty(&objectives_json)?,
             serde_json::to_string_pretty(&entity_contexts)?,
             actor_name,
             actor_id,
             via_type,
             action_id,
-            player_input
+            player_input,
+            pre_outcome_block
         );
 
-        let parsed: Value = match self.gemini.generate_narrative(&prompt, system_instruction).await {
+        let localized_system = format!("{}\n{}", lang_instruction, system_instruction);
+        let parsed: Value = match crate::llm::generate_json_resilient(
+            &self.gemini,
+            self.deepseek.as_ref(),
+            &prompt,
+            &localized_system,
+        )
+        .await
+        {
             Ok(raw) => {
                 let clean_json = Self::extract_json(&raw);
                 serde_json::from_str(&clean_json).unwrap_or_else(|_| {
@@ -958,7 +1956,7 @@ Você DEVE responder APENAS com um JSON puro no seguinte formato:
             }
             Err(e) => {
                 eprintln!(
-                    "[ENVIRONMENT_AGENT] Aviso ao chamar Gemini API: {}. Executando motor tático determinístico offline.",
+                    "[ENVIRONMENT_AGENT] Aviso ao chamar LLM (Gemini/DeepSeek): {}. Executando motor tático determinístico offline.",
                     e
                 );
                 Self::build_offline_parsed_json(actor_name, player_input, via_type)
@@ -971,291 +1969,156 @@ Você DEVE responder APENAS com um JSON puro no seguinte formato:
             .unwrap_or("Você executa sua ação tática no cenário.")
             .to_string();
 
-        let environment_active_turn = parsed["environment_active_turn"]
-            .as_str()
-            .unwrap_or("As forças hostis no campo de batalha reagem imediatamente à sua movimentação!")
-            .to_string();
-
-        let mut mechanical_intent = if parsed["mechanical_intent"].is_object() {
-            Some(parsed["mechanical_intent"].clone())
+        let environment_active_turn = if !scene.has_live_hostiles() && scene.in_combat {
+            "Os últimos golpes encerram a resistência inimiga; o campo de batalha silencia.".to_string()
         } else {
-            None
+            parsed["environment_active_turn"]
+                .as_str()
+                .unwrap_or("O ambiente reage à movimentação e às decisões do grupo.")
+                .to_string()
         };
 
-        // 4. Classificação Mecânica Determinística (Fuga, Cura, Ataque/Magia Ofensiva ou Teste de Perícia)
-        let is_flee = act_id_lower.contains("flee")
-            || act_id_lower.contains("retreat")
-            || act_id_lower.contains("fugir")
-            || act_id_lower.contains("retirada")
-            || input_lower.contains("fugir")
-            || input_lower.contains("fuga")
-            || input_lower.contains("retirada tática")
-            || input_lower.contains("retirada tatica")
-            || input_lower.contains("recuar da batalha");
-
-        let is_heal = !is_flee
-            && (act_id_lower.contains("heal")
-                || act_id_lower.contains("cure")
-                || act_id_lower.contains("second_wind")
-                || act_id_lower.contains("potion")
-                || input_lower.contains("curar ferimentos")
-                || input_lower.contains("palavra curativa")
-                || input_lower.contains("retomar o fôlego")
-                || input_lower.contains("retomar o folego")
-                || input_lower.contains("poção de cura")
-                || input_lower.contains("pocao de cura")
-                || input_lower.contains("imposição das mãos")
-                || input_lower.contains("imposicao das maos"));
-
-        let is_buff_only = input_lower.contains("bênção")
-            || input_lower.contains("bencao")
-            || input_lower.contains("escudo da fé")
-            || input_lower.contains("escudo da fe")
-            || input_lower.contains("esquivar")
-            || act_id_lower.contains("dodge");
-
-        let is_spell_attack = !is_heal
-            && !is_buff_only
-            && (act_id_lower.contains("spell")
-                || act_id_lower.contains("cantrip")
-                || input_lower.contains("conjurar")
-                || input_lower.contains("magia")
-                || input_lower.contains("bola de fogo")
-                || input_lower.contains("mísseis")
-                || input_lower.contains("misseis")
-                || input_lower.contains("raio")
-                || input_lower.contains("rajada")
-                || input_lower.contains("chama")
-                || input_lower.contains("trovão")
-                || input_lower.contains("trovao"));
-
-        let is_weapon_or_offensive_attack = !is_flee
-            && !is_heal
-            && !is_buff_only
-            && !is_dash
-            && (is_spell_attack
-                || act_id_lower.contains("attack")
-                || act_id_lower.contains("strike")
-                || act_id_lower.contains("smite")
-                || (via_type == "via1"
-                    && (input_lower.contains("ataque")
-                        || input_lower.contains("atacar")
-                        || input_lower.contains("golpe")
-                        || input_lower.contains("disparo")
-                        || input_lower.contains("espada")
-                        || input_lower.contains("arco")
-                        || input_lower.contains("adaga")
-                        || input_lower.contains("machado")
-                        || input_lower.contains("martelo")
-                        || input_lower.contains("lança")
-                        || input_lower.contains("punho")))
-                || input_lower.contains("ataco")
-                || input_lower.contains("atacar")
-                || input_lower.contains("golpeio")
-                || input_lower.contains("disparo contra")
-                || mechanical_intent
-                    .as_ref()
-                    .and_then(|m| m["action"].as_str())
-                    .map(|a| a == "attack")
-                    .unwrap_or(false));
-
-        let mut rules_result: Option<Value> = None;
-        let mut fled_successfully = false;
-
-        if is_flee {
-            let dc = 12;
-            let flee_payload = json!({
-                "action": "skill_check",
-                "skill": "Athletics",
-                "actor": actor_name,
-                "actor_id": actor_id,
-                "dc": dc
-            });
-            let resolved = RulesResolver::resolve_with_scene(
-                &flee_payload,
-                state,
-                Some(scene),
-                Some(entity_store),
-            );
-
-            let d20 = resolved["d20_roll"].as_i64().unwrap_or(10) as i32;
-            let mod_val = resolved["modifier"].as_i64().unwrap_or(3) as i32;
-            let total = resolved["total"].as_i64().unwrap_or(13) as i32;
-            let is_success = resolved["is_success"].as_bool().unwrap_or(total >= dc);
-
-            if is_success {
-                scene.in_combat = false;
-                fled_successfully = true;
-                player_text = format!(
-                    "{}\n\n🏃 **[RETIRADA TÁTICA BEM-SUCEDIDA! Teste de Destreza/Atletismo: d20={}+{} ({}) vs CD {} => SUCESSO! O grupo rompe o engajamento e recua em segurança!]**",
-                    player_text, d20, mod_val, total, dc
-                );
+        let mut mechanical_intent = pre_resolved_intent.or_else(|| {
+            if parsed["mechanical_intent"].is_object() {
+                Some(parsed["mechanical_intent"].clone())
             } else {
-                player_text = format!(
-                    "{}\n\n⚠️ **[FALHA NA RETIRADA TÁTICA! Teste de Destreza/Atletismo: d20={}+{} ({}) vs CD {} => FALHA! Os inimigos cortam a rota de fuga e o combate continua!]**",
-                    player_text, d20, mod_val, total, dc
-                );
+                None
             }
+        });
 
-            let flee_intent = json!({
-                "action": "flee",
-                "actor": actor_name,
-                "actor_id": actor_id,
-                "skill": "Athletics",
-                "dc": dc
-            });
-            mechanical_intent = Some(flee_intent);
-            rules_result = Some(json!({
-                "status": "success",
-                "action": "flee",
-                "actor": actor_name,
-                "skill": "Athletics",
-                "d20_roll": d20,
-                "modifier": mod_val,
-                "total": total,
-                "dc": dc,
-                "is_success": is_success,
-                "combat_ended": is_success
-            }));
-        } else if is_heal {
-            let heal_payload = json!({
-                "action": "heal",
-                "actor": actor_name,
-                "actor_id": actor_id,
-                "spell": "Cure Wounds",
-                "target": actor_name
-            });
-            let resolved = RulesResolver::resolve_with_scene(
-                &heal_payload,
-                state,
-                Some(scene),
-                Some(entity_store),
-            );
+        let mut rules_result: Option<Value> = pre_resolved_rules;
 
-            let heal_amount = resolved["heal_amount"].as_i64().unwrap_or(7) as i32;
-            let new_hp = resolved["target_hp_remaining"].as_i64().unwrap_or(12) as i32;
-            let max_hp = resolved["target_max_hp"].as_i64().unwrap_or(12) as i32;
-
-            Self::sync_player_hp_to_store(entity_store, actor_id, actor_name, new_hp);
-
-            player_text = format!(
-                "{} [💚 D&D 5e Cura (Cure Wounds): +{} PV => {}/{} PV]",
-                player_text, heal_amount, new_hp, max_hp
-            );
-
-            mechanical_intent = Some(heal_payload);
-            rules_result = Some(resolved);
-        } else if is_weapon_or_offensive_attack && scene.participants.iter().any(|p| !p.is_player && p.is_hostile) {
-            let target_hint = mechanical_intent
+        if let Some(ref suffix) = pre_mechanical_suffix {
+            if suffix.starts_with("\n\n") {
+                player_text = format!("{}{}", player_text, suffix);
+            } else {
+                player_text = format!("{} {}", player_text, suffix);
+            }
+        } else if rules_result.is_none() {
+            let llm_wants_attack = mechanical_intent
                 .as_ref()
-                .and_then(|m| m["target"].as_str())
-                .filter(|t| !t.is_empty() && *t != "id_do_alvo")
-                .unwrap_or(player_input);
+                .and_then(|m| m["action"].as_str())
+                .map(|a| a == "attack")
+                .unwrap_or(false);
 
-            let atk_payload = json!({
-                "action": "attack",
-                "actor": actor_name,
-                "actor_id": actor_id,
-                "target": target_hint,
-                "is_spell": is_spell_attack
-            });
-            mechanical_intent = Some(atk_payload.clone());
+            if llm_wants_attack
+                && scene
+                    .participants
+                    .iter()
+                    .any(|p| !p.is_player && p.is_hostile && !p.is_dead && p.current_hp > 0)
+            {
+                let target_hint = mechanical_intent
+                    .as_ref()
+                    .and_then(|m| m["target"].as_str())
+                    .filter(|t| !t.is_empty() && *t != "id_do_alvo")
+                    .unwrap_or(player_input);
 
-            let resolved = RulesResolver::resolve_with_scene(
-                &atk_payload,
-                state,
-                Some(scene),
-                Some(entity_store),
-            );
+                let atk_payload = json!({
+                    "action": "attack",
+                    "actor": actor_name,
+                    "actor_id": actor_id,
+                    "target": target_hint,
+                    "action_id": action_id,
+                    "is_spell": is_spell_attack
+                });
+                mechanical_intent = Some(atk_payload.clone());
 
-            let d20_roll = resolved["d20_roll"].as_i64().unwrap_or(10);
-            let modifier = resolved["modifier"].as_i64().unwrap_or(4);
-            let total_hit = resolved["total_to_hit"].as_i64().unwrap_or(14);
-            let target_ac = resolved["target_ac"].as_i64().unwrap_or(13);
-            let is_hit = resolved["is_hit"].as_bool().unwrap_or(false);
-            let is_crit = resolved["is_critical"].as_bool().unwrap_or(false);
-            let dmg = resolved["damage"].as_i64().unwrap_or(0);
-            let target_name = resolved["target"].as_str().unwrap_or("Inimigo");
-            let hp_rem = resolved["target_hp_remaining"].as_i64().unwrap_or(0);
-            let hp_max = resolved["target_max_hp"].as_i64().unwrap_or(12);
-            let killed = resolved["target_killed"].as_bool().unwrap_or(false);
-
-            if is_hit {
-                let hit_label = if is_crit { "ACERTO CRÍTICO" } else { "ACERTO" };
-                let kill_label = if killed { " — 💀 INIMIGO ABATIDO!" } else { "" };
-                player_text = format!(
-                    "{} [⚔️ D&D 5e Ataque contra {}: d20={}+{} ({}) vs CA {} => {}! Dano: -{} PV (HP: {}/{}{})]",
-                    player_text, target_name, d20_roll, modifier, total_hit, target_ac, hit_label, dmg, hp_rem, hp_max, kill_label
-                );
-            } else {
-                player_text = format!(
-                    "{} [🛡️ D&D 5e Ataque contra {}: d20={}+{} ({}) vs CA {} => ERROU! (HP: {}/{})]",
-                    player_text, target_name, d20_roll, modifier, total_hit, target_ac, hp_rem, hp_max
-                );
-            }
-
-            rules_result = Some(resolved);
-        } else {
-            // Se for Via 2 sem mechanical_intent da IA, extrai da opção de cenário sugerida
-            if mechanical_intent.is_none() && via_type == "via2" {
-                if let Some(aid) = action_id {
-                    if let Some(opt) = scene.scenario_options.iter().find(|o| o["id"].as_str() == Some(aid)) {
-                        let skill = opt["skillCheckSuggested"]["skill"].as_str().unwrap_or("Perception");
-                        let dc = opt["skillCheckSuggested"]["dcEstimate"].as_i64().unwrap_or(13);
-                        mechanical_intent = Some(json!({
-                            "action": "skill_check",
-                            "actor": actor_name,
-                            "actor_id": actor_id,
-                            "skill": skill,
-                            "dc": dc
-                        }));
-                    }
-                }
-            }
-
-            if let Some(ref mut intent) = mechanical_intent {
-                if let Some(obj) = intent.as_object_mut() {
-                    obj.insert("actor".to_string(), json!(actor_name));
-                    obj.insert("actor_id".to_string(), json!(actor_id));
-                }
-                let mut resolved = RulesResolver::resolve_with_scene(
-                    intent,
+                let resolved = RulesResolver::resolve_with_scene(
+                    &atk_payload,
                     state,
                     Some(scene),
                     Some(entity_store),
                 );
 
-                if let Some(target_id) = intent["target"].as_str() {
-                    if let Ok(Some(target_sheet)) = entity_store.get_world_entity(target_id) {
-                        let (dc_adj, dice_mode) = target_sheet.get_modifiers_against(actor_id);
-                        if dc_adj != 0 || dice_mode.is_some() {
-                            resolved["memory_modifier_applied"] = json!({
-                                "dc_adjustment": dc_adj,
-                                "dice_mode": dice_mode
-                            });
+                let d20_roll = resolved["d20_roll"].as_i64().unwrap_or(10);
+                let modifier = resolved["modifier"].as_i64().unwrap_or(4);
+                let total_hit = resolved["total_to_hit"].as_i64().unwrap_or(14);
+                let target_ac = resolved["target_ac"].as_i64().unwrap_or(13);
+                let is_hit = resolved["is_hit"].as_bool().unwrap_or(false);
+                let is_crit = resolved["is_critical"].as_bool().unwrap_or(false);
+                let dmg = resolved["damage"].as_i64().unwrap_or(0);
+                let target_name = resolved["target"].as_str().unwrap_or("Inimigo");
+                let hp_rem = resolved["target_hp_remaining"].as_i64().unwrap_or(0);
+                let hp_max = resolved["target_max_hp"].as_i64().unwrap_or(1);
+                let killed = resolved["target_killed"].as_bool().unwrap_or(false);
+
+                if is_hit {
+                    let hit_label = if is_crit { "ACERTO CRÍTICO" } else { "ACERTO" };
+                    let kill_label = if killed { " — 💀 INIMIGO ABATIDO!" } else { "" };
+                    player_text = format!(
+                        "{} [⚔️ D&D 5e Ataque contra {}: d20={}+{} ({}) vs CA {} => {}! Dano: -{} PV (HP: {}/{}{})]",
+                        player_text, target_name, d20_roll, modifier, total_hit, target_ac, hit_label, dmg, hp_rem, hp_max, kill_label
+                    );
+                } else {
+                    player_text = format!(
+                        "{} [🛡️ D&D 5e Ataque contra {}: d20={}+{} ({}) vs CA {} => ERROU! (HP: {}/{})]",
+                        player_text, target_name, d20_roll, modifier, total_hit, target_ac, hp_rem, hp_max
+                    );
+                }
+
+                rules_result = Some(resolved);
+            } else {
+                // Se for Via 2 sem mechanical_intent da IA, extrai da opção de cenário sugerida
+                if mechanical_intent.is_none() && via_type == "via2" {
+                    if let Some(aid) = action_id {
+                        if let Some(opt) = scene.scenario_options.iter().find(|o| o["id"].as_str() == Some(aid)) {
+                            let skill = opt["skillCheckSuggested"]["skill"].as_str().unwrap_or("Perception");
+                            let dc = opt["skillCheckSuggested"]["dcEstimate"].as_i64().unwrap_or(13);
+                            mechanical_intent = Some(json!({
+                                "action": "skill_check",
+                                "actor": actor_name,
+                                "actor_id": actor_id,
+                                "skill": skill,
+                                "dc": dc
+                            }));
                         }
                     }
                 }
 
-                let d20_roll = resolved["d20_roll"].as_i64().unwrap_or(10);
-                let total = resolved["total"]
-                    .as_i64()
-                    .or_else(|| resolved["total_to_hit"].as_i64())
-                    .unwrap_or(12);
-                let is_success = resolved["is_success"]
-                    .as_bool()
-                    .or_else(|| resolved["is_hit"].as_bool())
-                    .unwrap_or(true);
+                if let Some(ref mut intent) = mechanical_intent {
+                    if let Some(obj) = intent.as_object_mut() {
+                        obj.insert("actor".to_string(), json!(actor_name));
+                        obj.insert("actor_id".to_string(), json!(actor_id));
+                    }
+                    let mut resolved = RulesResolver::resolve_with_scene(
+                        intent,
+                        state,
+                        Some(scene),
+                        Some(entity_store),
+                    );
 
-                player_text = format!(
-                    "{} [D&D 5e: Rolagem d20={} (Total={}) => {}]",
-                    player_text,
-                    d20_roll,
-                    total,
-                    if is_success { "SUCESSO" } else { "FALHA" }
-                );
+                    if let Some(target_id) = intent["target"].as_str() {
+                        if let Ok(Some(target_sheet)) = entity_store.get_world_entity(target_id) {
+                            let (dc_adj, dice_mode) = target_sheet.get_modifiers_against(actor_id);
+                            if dc_adj != 0 || dice_mode.is_some() {
+                                resolved["memory_modifier_applied"] = json!({
+                                    "dc_adjustment": dc_adj,
+                                    "dice_mode": dice_mode
+                                });
+                            }
+                        }
+                    }
 
-                rules_result = Some(resolved);
+                    let d20_roll = resolved["d20_roll"].as_i64().unwrap_or(10);
+                    let total = resolved["total"]
+                        .as_i64()
+                        .or_else(|| resolved["total_to_hit"].as_i64())
+                        .unwrap_or(12);
+                    let is_success = resolved["is_success"]
+                        .as_bool()
+                        .or_else(|| resolved["is_hit"].as_bool())
+                        .unwrap_or(true);
+
+                    player_text = format!(
+                        "{} [D&D 5e: Rolagem d20={} (Total={}) => {}]",
+                        player_text,
+                        d20_roll,
+                        total,
+                        if is_success { "SUCESSO" } else { "FALHA" }
+                    );
+
+                    rules_result = Some(resolved);
+                }
             }
         }
 
@@ -1266,13 +2129,18 @@ Você DEVE responder APENAS com um JSON puro no seguinte formato:
         let mut enemy_combat_logs = Vec::new();
         let mut enemy_turns_json = Vec::new();
 
-        if !is_bonus_action {
+        if !is_bonus_action && scene.in_combat && scene.has_live_hostiles() {
             let (logs, turns, ally_victory) =
                 Self::advance_to_next_player_and_run_npcs(scene, entity_store);
             enemy_combat_logs = logs;
             enemy_turns_json = turns;
             if ally_victory {
                 victory_achieved = true;
+            }
+        } else if !scene.in_combat || !scene.has_live_hostiles() {
+            // Fora de combate (exploração narrativa): restaura orçamento imediatamente sem prender turnos
+            for p in scene.participants.iter_mut().filter(|p| p.is_player && !p.is_dead) {
+                p.actions_budget.reset_turn();
             }
         }
 
@@ -1341,6 +2209,14 @@ Você DEVE responder APENAS com um JSON puro no seguinte formato:
             && parsed["party_departed"].as_bool().unwrap_or(false)
         {
             scene_res = Some(SceneResolutionReason::PartyDeparted);
+        }
+
+        if scene_res.is_none() {
+            if let Some(reason) = scene.check_completion() {
+                if !victory_achieved {
+                    scene_res = Some(reason);
+                }
+            }
         }
 
         // 10. Registra turno no histórico da Cena Viva
@@ -1466,8 +2342,11 @@ mod tests {
                     armor_class: 16,
                     is_dead: false,
                     actions_budget: ActionsBudget::default(),
-                    position: Some((10, 20)),
+                    position: Some((10.0, 20.0)),
                     token_role: Some("Fighter".to_string()),
+                    token_image: None,
+                    sprite_coords: None,
+                    active_conditions: Vec::new(),
                 },
                 TurnParticipant {
                     id: "goblin_1".to_string(),
@@ -1482,8 +2361,11 @@ mod tests {
                     armor_class: 13,
                     is_dead: true,
                     actions_budget: ActionsBudget::default(),
-                    position: Some((30, 20)),
+                    position: Some((30.0, 20.0)),
                     token_role: Some("Inimigo".to_string()),
+                    token_image: None,
+                    sprite_coords: None,
+                    active_conditions: Vec::new(),
                 },
                 TurnParticipant {
                     id: "boss_1".to_string(),
@@ -1498,8 +2380,11 @@ mod tests {
                     armor_class: 15,
                     is_dead: true,
                     actions_budget: ActionsBudget::default(),
-                    position: Some((40, 20)),
+                    position: Some((40.0, 20.0)),
                     token_role: Some("Chefe".to_string()),
+                    token_image: None,
+                    sprite_coords: None,
+                    active_conditions: Vec::new(),
                 },
             ],
         );
@@ -1537,8 +2422,11 @@ mod tests {
                 armor_class: 13,
                 is_dead: true,
                 actions_budget: ActionsBudget::default(),
-                position: Some((20, 20)),
+                position: Some((20.0, 20.0)),
                 token_role: Some("Inimigo".to_string()),
+                token_image: None,
+                sprite_coords: None,
+                active_conditions: Vec::new(),
             }],
         );
 
