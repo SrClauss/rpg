@@ -161,7 +161,7 @@ pub async fn add_local_player() {}
 
 #[utoipa::path(
     post,
-    path = "/api/campaign/{id}/sync-party",
+    path = "/api/campaigns/{id}/sync-party",
     tag = "Campanhas Multiplayer",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -176,7 +176,7 @@ pub async fn sync_party() {}
 
 #[utoipa::path(
     get,
-    path = "/api/campaign/{id}/state",
+    path = "/api/campaigns/{id}/state",
     tag = "Campanhas Multiplayer",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -190,7 +190,7 @@ pub async fn get_campaign_state() {}
 
 #[utoipa::path(
     get,
-    path = "/api/campaign/{id}/chronicle",
+    path = "/api/campaigns/{id}/chronicle",
     tag = "Campanhas Multiplayer",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -204,7 +204,7 @@ pub async fn get_campaign_chronicle() {}
 
 #[utoipa::path(
     get,
-    path = "/api/campaign/{id}/entities",
+    path = "/api/campaigns/{id}/entities",
     tag = "Campanhas Multiplayer",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -218,7 +218,7 @@ pub async fn get_campaign_entities() {}
 
 #[utoipa::path(
     post,
-    path = "/api/campaign/{id}/scene/start",
+    path = "/api/campaigns/{id}/scene/start",
     tag = "Cenas Vivas & Combate Tático",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -233,7 +233,7 @@ pub async fn start_scene() {}
 
 #[utoipa::path(
     post,
-    path = "/api/campaign/{id}/scene/claim_item",
+    path = "/api/campaigns/{id}/scene/claim_item",
     tag = "Cenas Vivas & Combate Tático",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -248,7 +248,7 @@ pub async fn claim_scene_item() {}
 
 #[utoipa::path(
     post,
-    path = "/api/campaign/{id}/scene/resolve",
+    path = "/api/campaigns/{id}/scene/resolve",
     tag = "Cenas Vivas & Combate Tático",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -263,7 +263,7 @@ pub async fn resolve_scene() {}
 
 #[utoipa::path(
     post,
-    path = "/api/campaign/{id}/scene/move",
+    path = "/api/campaigns/{id}/scene/move",
     tag = "Cenas Vivas & Combate Tático",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -278,7 +278,7 @@ pub async fn move_scene_actor() {}
 
 #[utoipa::path(
     post,
-    path = "/api/campaign/{id}/scene/end-turn",
+    path = "/api/campaigns/{id}/scene/end-turn",
     tag = "Cenas Vivas & Combate Tático",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -293,7 +293,7 @@ pub async fn end_scene_turn() {}
 
 #[utoipa::path(
     post,
-    path = "/api/campaign/{id}/action/turn",
+    path = "/api/campaigns/{id}/action/turn",
     tag = "Ações de Turno (Três Vias)",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -308,7 +308,7 @@ pub async fn process_turn_action() {}
 
 #[utoipa::path(
     get,
-    path = "/api/campaign/{id}/slots",
+    path = "/api/campaigns/{id}/slots",
     tag = "Campanhas Multiplayer",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -322,7 +322,7 @@ pub async fn get_campaign_slots() {}
 
 #[utoipa::path(
     post,
-    path = "/api/campaign/{id}/chat",
+    path = "/api/campaigns/{id}/chat",
     tag = "Chat da Party",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -337,7 +337,7 @@ pub async fn send_party_chat() {}
 
 #[utoipa::path(
     get,
-    path = "/api/campaign/{id}/audit",
+    path = "/api/campaigns/{id}/audit",
     tag = "Campanhas Multiplayer",
     params(
         ("id" = String, Path, description = "ID único da campanha")
@@ -361,7 +361,7 @@ pub async fn list_saved_campaigns() {}
 
 #[utoipa::path(
     get,
-    path = "/api/campaign/{id}/export",
+    path = "/api/campaigns/{id}/export",
     tag = "Campanhas Multiplayer",
     params(
         ("id" = String, Path, description = "ID único da campanha")

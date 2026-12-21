@@ -73,6 +73,47 @@ impl SpellSlots {
     }
 }
 
+/// Gerenciador de Magia de Pacto do Bruxo (Pact Magic - recupera em Descanso Curto)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PactMagicSlots {
+    pub slot_level: u8,
+    pub max_slots: u8,
+    pub current_slots: u8,
+}
+
+impl PactMagicSlots {
+    pub fn new(max_slots: u8, slot_level: u8) -> Self {
+        Self {
+            slot_level,
+            max_slots,
+            current_slots: max_slots,
+        }
+    }
+
+    pub fn has_slot(&self, min_level: u8) -> bool {
+        if min_level == 0 {
+            return true;
+        }
+        self.current_slots > 0 && self.slot_level >= min_level
+    }
+
+    pub fn consume_slot(&mut self, min_level: u8) -> bool {
+        if min_level == 0 {
+            return true;
+        }
+        if self.has_slot(min_level) {
+            self.current_slots -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn recover_all(&mut self) {
+        self.current_slots = self.max_slots;
+    }
+}
+
 /// Rastreia uma Magia que exige Concentração ativa
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActiveConcentration {
@@ -83,22 +124,46 @@ pub struct ActiveConcentration {
 impl Entity {
     /// Ao sofrer dano, se a Entidade tiver uma magia em Concentração ativa, deve realizar
     /// um Teste de Salvaguarda de Constituição (CD = max(10, dano / 2)).
-    /// Se falhar, perde a concentração!
+    /// Considera proficiência nativa da classe/talento e vantagem de *War Caster*.
+    /// Se estiver a 0 PV ou incapacitada, perde a concentração imediatamente.
     pub fn check_concentration_on_damage(
         &mut self,
         damage_taken: i32,
         is_con_save_proficient: bool,
     ) -> Option<CheckResult> {
+        self.check_concentration_on_damage_with_mode(damage_taken, is_con_save_proficient, false)
+    }
+
+    /// Variante com flag explícita de `has_war_caster` (além da verificação automática na ficha).
+    pub fn check_concentration_on_damage_with_mode(
+        &mut self,
+        damage_taken: i32,
+        is_con_save_proficient: bool,
+        has_war_caster: bool,
+    ) -> Option<CheckResult> {
         if self.active_concentration.is_none() || damage_taken <= 0 {
             return None;
         }
 
+        if self.current_hp <= 0 || self.is_incapacitated() {
+            self.active_concentration = None;
+            return None;
+        }
+
         let dc = std::cmp::max(10, damage_taken / 2);
+        let proficient =
+            is_con_save_proficient || self.is_saving_throw_proficient(Ability::Constitution);
+        let mode = if has_war_caster || self.has_war_caster() {
+            DiceMode::Advantage
+        } else {
+            DiceMode::Normal
+        };
+
         let check_result = roll_saving_throw(
             self,
             Ability::Constitution,
-            is_con_save_proficient,
-            DiceMode::Normal,
+            proficient,
+            mode,
             Some(dc),
         );
 

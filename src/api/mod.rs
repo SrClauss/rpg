@@ -1,23 +1,38 @@
 pub mod admin;
 pub mod auth;
+pub mod babel;
+pub mod billing;
 pub mod campaign;
+pub mod character;
 pub mod error;
+pub mod global_lobby;
 pub mod helpers;
+pub mod middleware;
 pub mod models;
+pub mod narrative;
 pub mod openapi;
 pub mod scene;
 pub mod state;
+pub mod tones;
 pub mod turn;
+pub mod webhooks_outbound;
+pub mod world;
 pub mod ws;
 
 pub use admin::admin_router;
 pub use auth::auth_router;
+pub use babel::babel_router;
 pub use campaign::campaign_router;
+pub use character::character_router;
 pub use error::{ApiError, ApiResult};
+pub use global_lobby::global_lobby_router;
+pub use narrative::narrative_router;
 pub use openapi::{swagger_router, ApiDoc};
 pub use scene::scene_router;
 pub use state::ServerState;
+pub use tones::tones_router;
 pub use turn::turn_router;
+pub use world::world_router;
 pub use ws::ws_router;
 
 use axum::{routing::get, Json, Router};
@@ -49,8 +64,16 @@ pub fn app_router(server_state: ServerState) -> Router {
         .merge(auth_router())
         .merge(admin_router())
         .merge(campaign_router())
+        .merge(character_router())
         .merge(scene_router())
         .merge(turn_router())
+        .merge(narrative_router())
+        .merge(tones_router())
+        .merge(world_router())
+        .merge(billing::billing_router())
+        .merge(global_lobby_router())
+        .merge(babel_router())
+        .merge(webhooks_outbound::webhooks_outbound_router())
         .merge(ws_router())
         .merge(swagger_router())
         .layer(cors)

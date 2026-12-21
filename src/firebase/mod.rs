@@ -1,0 +1,231 @@
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+#[derive(Clone, Debug)]
+pub struct FirebaseConfig {
+    pub project_id: Option<String>,
+    pub database_id: String,
+    pub rtdb_url: Option<String>,
+    pub static_token: Option<String>,
+}
+
+impl FirebaseConfig {
+    pub fn from_env() -> Self {
+        let project_id = std::env::var("FIRESTORE_PROJECT_ID")
+            .ok()
+            .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let database_id = std::env::var("FIRESTORE_DATABASE_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(default)".to_string());
+        let rtdb_url = std::env::var("FIREBASE_RTDB_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let static_token = std::env::var("FIREBASE_AUTH_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            project_id,
+            database_id,
+            rtdb_url,
+            static_token,
+        }
+    }
+
+    pub fn is_firestore_enabled(&self) -> bool {
+        self.project_id.is_some()
+    }
+
+    pub fn is_rtdb_enabled(&self) -> bool {
+        self.rtdb_url.is_some()
+    }
+}
+
+#[derive(Clone)]
+pub struct FirebaseClient {
+    pub config: FirebaseConfig,
+    http: Client,
+    cached_token: Arc<RwLock<Option<(String, i64)>>>,
+}
+
+impl FirebaseClient {
+    pub fn new(config: FirebaseConfig) -> Self {
+        Self {
+            config,
+            http: Client::builder()
+                .timeout(std::time::Duration::from_secs(8))
+                .build()
+                .unwrap_or_else(|_| Client::new()),
+            cached_token: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(FirebaseConfig::from_env())
+    }
+
+    pub fn global() -> &'static FirebaseClient {
+        static GLOBAL: std::sync::OnceLock<FirebaseClient> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(FirebaseClient::from_env)
+    }
+
+    /// Obtém token OAuth2 via `FIREBASE_AUTH_TOKEN` ou GCP Metadata Server (Cloud Run).
+    pub async fn get_access_token(&self) -> Result<String, String> {
+        if let Some(ref tok) = self.config.static_token {
+            return Ok(tok.clone());
+        }
+        let now = chrono::Utc::now().timestamp();
+        {
+            let guard = self.cached_token.read().await;
+            if let Some((tok, exp)) = guard.as_ref() {
+                if *exp > now + 60 {
+                    return Ok(tok.clone());
+                }
+            }
+        }
+        let resp = self
+            .http
+            .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+            .header("Metadata-Flavor", "Google")
+            .send()
+            .await
+            .map_err(|e| format!("Metadata server indisponível: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(format!("Metadata server HTTP {}", resp.status()));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Erro ao ler token GCP: {}", e))?;
+        let token = body["access_token"]
+            .as_str()
+            .ok_or_else(|| "access_token ausente no Metadata Server".to_string())?
+            .to_string();
+        let expires_in = body["expires_in"].as_i64().unwrap_or(3000);
+        let mut guard = self.cached_token.write().await;
+        *guard = Some((token.clone(), now + expires_in));
+        Ok(token)
+    }
+
+    /// Salva um documento JSON serializado no Firestore (`collections/{collection}/{doc_id}`).
+    pub async fn firestore_set_json(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        payload: &Value,
+    ) -> Result<(), String> {
+        let Some(ref project_id) = self.config.project_id else {
+            return Ok(());
+        };
+        let token = self.get_access_token().await?;
+        let url = format!(
+            "https://firestore.googleapis.com/v1/projects/{}/databases/{}/documents/{}/{}",
+            project_id, self.config.database_id, collection, doc_id
+        );
+        let raw_json = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+        let body = json!({
+            "fields": {
+                "payload_json": { "stringValue": raw_json },
+                "updated_at": { "integerValue": chrono::Utc::now().timestamp().to_string() }
+            }
+        });
+        let resp = self
+            .http
+            .patch(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Firestore PATCH erro: {}", e))?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("Firestore PATCH falhou: {}", txt));
+        }
+        Ok(())
+    }
+
+    /// Carrega um documento JSON do Firestore.
+    pub async fn firestore_get_json(
+        &self,
+        collection: &str,
+        doc_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let Some(ref project_id) = self.config.project_id else {
+            return Ok(None);
+        };
+        let token = self.get_access_token().await?;
+        let url = format!(
+            "https://firestore.googleapis.com/v1/projects/{}/databases/{}/documents/{}/{}",
+            project_id, self.config.database_id, collection, doc_id
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| format!("Firestore GET erro: {}", e))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("Firestore GET falhou: {}", txt));
+        }
+        let doc: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let Some(raw) = doc["fields"]["payload_json"]["stringValue"].as_str() else {
+            return Ok(None);
+        };
+        let parsed: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        Ok(Some(parsed))
+    }
+
+    /// Publica estado ou evento no Firebase Realtime Database (RTDB) para push em tempo real sem WebSockets.
+    pub async fn rtdb_put(&self, path: &str, payload: &Value) -> Result<(), String> {
+        let Some(ref base_url) = self.config.rtdb_url else {
+            return Ok(());
+        };
+        let clean_path = path.trim_start_matches('/');
+        let mut url = format!("{}/{}.json", base_url, clean_path);
+        if let Ok(token) = self.get_access_token().await {
+            url.push_str(&format!("?access_token={}", token));
+        }
+        let resp = self
+            .http
+            .put(&url)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("RTDB PUT erro: {}", e))?;
+        if !resp.status().is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("RTDB PUT falhou: {}", txt));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_firebase_config_disabled_by_default() {
+        let cfg = FirebaseConfig {
+            project_id: None,
+            database_id: "loreia".to_string(),
+            rtdb_url: None,
+            static_token: None,
+        };
+        assert!(!cfg.is_firestore_enabled());
+        assert!(!cfg.is_rtdb_enabled());
+        assert_eq!(cfg.database_id, "loreia");
+    }
+}

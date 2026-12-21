@@ -121,6 +121,38 @@ impl NarrativeSkeleton {
         }
     }
 
+    pub fn all_acts_completed(&self) -> bool {
+        !self.expected_acts.is_empty() && self.expected_acts.iter().all(|a| a.completed)
+    }
+
+    pub fn completed_acts_count(&self) -> usize {
+        self.expected_acts.iter().filter(|a| a.completed).count()
+    }
+
+    /// Canonical progress formula matching `list_saved_campaigns` across Hub and Table.
+    pub fn progress_pct(&self, campaign_status: &str) -> u32 {
+        if campaign_status == "concluded" || campaign_status == "completed" {
+            return 100;
+        }
+        let total_acts = self.expected_acts.len();
+        if total_acts == 0 {
+            return 0;
+        }
+        ((self.completed_acts_count() * 100) / total_acts).min(100) as u32
+    }
+
+    /// Triggers any due `autonomous_world_events` up to `up_to_chapter` idempotently once.
+    pub fn trigger_due_world_events(&mut self, up_to_chapter: u32) -> Vec<AutonomousWorldEvent> {
+        let mut triggered = Vec::new();
+        for ev in self.autonomous_world_events.iter_mut() {
+            if ev.trigger_chapter <= up_to_chapter && !ev.executed {
+                ev.executed = true;
+                triggered.push(ev.clone());
+            }
+        }
+        triggered
+    }
+
     pub fn record_corruption(
         &mut self,
         divergence_reason: &str,
@@ -136,8 +168,86 @@ impl NarrativeSkeleton {
             new_plan_summary: new_plan.to_string(),
         });
 
-        // Retém atos já completados e substitui os futuros
-        self.expected_acts.truncate(self.current_act_index);
-        self.expected_acts.extend(new_remaining_acts);
+        // Preserva o ato atual (já concluído ou em conclusão) e todos os anteriores; substitui apenas os atos futuros
+        let keep_count = (self.current_act_index + 1).min(self.expected_acts.len());
+        self.expected_acts.truncate(keep_count);
+        let base_act_num = self
+            .expected_acts
+            .last()
+            .map(|a| a.act_number)
+            .unwrap_or(0);
+        let renumbered: Vec<SkeletonNode> = new_remaining_acts
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut node)| {
+                let next_num = base_act_num + 1 + (i as u32);
+                node.act_number = next_num;
+                node.completed = false;
+                node
+            })
+            .collect();
+        self.expected_acts.extend(renumbered);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_record_corruption_preserves_completed_current_act_and_renumbers() {
+        let mut sk = NarrativeSkeleton::new("Premissa", "epic");
+        sk.expected_acts = vec![
+            SkeletonNode {
+                id: "act_1".into(),
+                act_number: 1,
+                title: "Ato 1".into(),
+                synopsis: "S1".into(),
+                expected_milestones: vec![],
+                completed: true,
+                arc_name: None,
+                arc_number: None,
+                boss_name: None,
+                battle_intensity: None,
+            },
+            SkeletonNode {
+                id: "act_2".into(),
+                act_number: 2,
+                title: "Ato 2".into(),
+                synopsis: "S2".into(),
+                expected_milestones: vec![],
+                completed: false,
+                arc_name: None,
+                arc_number: None,
+                boss_name: None,
+                battle_intensity: None,
+            },
+        ];
+        sk.current_act_index = 0;
+
+        sk.record_corruption(
+            "Desvio",
+            "Ato 1",
+            "Novo Ato 2",
+            vec![SkeletonNode {
+                id: "act_rep".into(),
+                act_number: 99,
+                title: "Ato 2 Adaptado".into(),
+                synopsis: "S2'".into(),
+                expected_milestones: vec![],
+                completed: true,
+                arc_name: None,
+                arc_number: None,
+                boss_name: None,
+                battle_intensity: None,
+            }],
+        );
+
+        assert_eq!(sk.expected_acts.len(), 2);
+        assert!(sk.expected_acts[0].completed);
+        assert_eq!(sk.expected_acts[0].act_number, 1);
+        assert_eq!(sk.expected_acts[1].act_number, 2);
+        assert!(!sk.expected_acts[1].completed);
+        assert_eq!(sk.progress_pct("active"), 50);
     }
 }

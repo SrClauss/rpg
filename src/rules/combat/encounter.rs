@@ -57,7 +57,10 @@ impl EncounterContext {
         let conditions: Vec<String> = entity
             .active_conditions
             .iter()
-            .map(|c| format!("{:?}", c))
+            .map(|c| match c {
+                crate::rules::conditions::Condition::Custom(label) => label.clone(),
+                other => format!("{:?}", other),
+            })
             .collect();
 
         self.active_rules.push(EncounterRuleSummary {
@@ -86,7 +89,10 @@ impl EncounterContext {
             .entity
             .active_conditions
             .iter()
-            .map(|c| format!("{:?}", c))
+            .map(|c| match c {
+                crate::rules::conditions::Condition::Custom(label) => label.clone(),
+                other => format!("{:?}", other),
+            })
             .collect();
 
         self.active_rules.push(EncounterRuleSummary {

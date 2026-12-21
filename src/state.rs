@@ -38,6 +38,26 @@ pub fn generate_4letter_player_code() -> String {
         .collect()
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct WorldBriefing {
+    pub public_premise: String,
+    pub world_setting: String,
+    pub active_conflicts: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LobbyHeroSelection {
+    pub hero_id: String,
+    pub owner_player_id: String,
+    pub name: String,
+    pub race: String,
+    pub class_name: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub stats: serde_json::Value,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CampaignManifest {
     pub campaign_id: String,
@@ -50,11 +70,47 @@ pub struct CampaignManifest {
     pub literary_style: String,
     pub hidden_skeleton: NarrativeSkeleton,
     pub created_at: String,
-    pub status: String, // "lobby", "active", "completed"
+    pub status: String, // "lobby", "active", "completed", "concluded"
     #[serde(default)]
     pub custom_monsters: Vec<serde_json::Value>,
     #[serde(default)]
     pub world_prologue: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>, // "ready_made" | "premise" | "skeleton"
+    #[serde(default)]
+    pub style: Option<String>, // "roleplay" | "balanced" | "combat"
+    #[serde(default)]
+    pub mode: Option<String>, // "solo" | "group"
+    #[serde(default)]
+    pub world_briefing: Option<WorldBriefing>,
+    #[serde(default)]
+    pub lobby_heroes: Vec<LobbyHeroSelection>,
+    #[serde(default)]
+    pub epilogue: Option<String>,
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
+    #[serde(default)]
+    pub member_user_ids: Vec<String>,
+    #[serde(default = "default_starting_level")]
+    pub starting_level: u8,
+}
+
+fn default_starting_level() -> u8 {
+    1
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct CampaignMetaState {
+    #[serde(default)]
+    pub world_flags: HashMap<String, String>,
+    #[serde(default)]
+    pub planned_actions: Vec<String>,
+    #[serde(default)]
+    pub counters: HashMap<String, i32>,
+    #[serde(default)]
+    pub lore_adaptations: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -74,6 +130,10 @@ pub struct CampaignState {
 
     // 3. Estatísticas de Partida
     pub entity_stats: HashMap<String, EntityStats>,
+
+    // 4. Meta-estado curto de direção da IA e estados do mundo
+    #[serde(default)]
+    pub meta_state: CampaignMetaState,
 }
 
 impl Default for CampaignState {
@@ -96,6 +156,7 @@ impl CampaignState {
             battle_grid: None,
             event_logs: Vec::new(),
             entity_stats: HashMap::new(),
+            meta_state: CampaignMetaState::default(),
         }
     }
 
@@ -109,6 +170,7 @@ impl CampaignState {
             battle_grid: None,
             event_logs: Vec::new(),
             entity_stats: HashMap::new(),
+            meta_state: CampaignMetaState::default(),
         }
     }
 
@@ -187,6 +249,17 @@ impl CampaignState {
     pub fn get_chronicle_book(&self) -> Result<ChronicleBook, Error> {
         self.init_campaign_dir()?;
         ChronicleBook::new(self.campaign_dir())
+    }
+
+    pub fn append_combat_log(&self, entry: &serde_json::Value) -> Result<(), Error> {
+        use std::fs::OpenOptions;
+        let dir = self.init_campaign_dir()?;
+        let path = dir.join("combat_log.jsonl");
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let line = serde_json::to_string(entry)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        writeln!(file, "{}", line)?;
+        Ok(())
     }
 
     fn atomic_write<P: AsRef<Path>>(path: P, content: &str) -> Result<(), Error> {

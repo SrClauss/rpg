@@ -2,6 +2,48 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+#[cfg(test)]
+use std::cell::RefCell;
+#[cfg(test)]
+use std::collections::VecDeque;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ROLL_QUEUE: RefCell<VecDeque<i32>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Empilha resultados fixos de dados na fila da thread atual (apenas para testes determinísticos).
+#[cfg(test)]
+pub fn push_test_rolls(rolls: &[i32]) {
+    TEST_ROLL_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        for &r in rolls {
+            q.push_back(r);
+        }
+    });
+}
+
+/// Limpa a fila de rolagens fixas da thread atual.
+#[cfg(test)]
+pub fn clear_test_rolls() {
+    TEST_ROLL_QUEUE.with(|q| q.borrow_mut().clear());
+}
+
+/// Rola 1 dado de `sides` lados, respeitando a fila determinística em `#[cfg(test)]` quando preenchida.
+pub fn roll_die(sides: i32) -> i32 {
+    if sides <= 0 {
+        return 0;
+    }
+    #[cfg(test)]
+    {
+        if let Some(forced) = TEST_ROLL_QUEUE.with(|q| q.borrow_mut().pop_front()) {
+            return forced.clamp(1, sides);
+        }
+    }
+    let mut rng = rand::thread_rng();
+    rng.gen_range(1..=sides)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiceMode {
@@ -85,13 +127,11 @@ impl Dice {
             };
         }
 
-        let mut rng = rand::thread_rng();
-
-        let mut roll_single_set = |qty: u8, sides: i32| -> (Vec<i32>, i32) {
+        let roll_single_set = |qty: u8, sides: i32| -> (Vec<i32>, i32) {
             let mut set = Vec::with_capacity(qty as usize);
             let mut sum = 0;
             for _ in 0..qty {
-                let val = rng.gen_range(1..=sides);
+                let val = roll_die(sides);
                 set.push(val);
                 sum += val;
             }

@@ -19,7 +19,7 @@ impl DeepSeekClient {
 
         Self {
             api_key,
-            base_url: base_url.unwrap_or_else(|| "[https://api.deepseek.com](https://api.deepseek.com)".to_string()),
+            base_url: base_url.unwrap_or_else(|| "https://api.deepseek.com".to_string()),
             client,
         }
     }
@@ -65,7 +65,21 @@ impl DeepSeekClient {
             .await
     }
 
-    async fn chat_completion(
+    /// Gera código puro (Rhai/Rust) para testes de QA ou implementações,
+    /// com baixa temperatura para determinismo sintático e remoção automática de markdown code fences.
+    pub async fn generate_code(
+        &self,
+        system_msg: &str,
+        user_content: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        let raw = self
+            .chat_completion(system_msg, user_content, 0.1, 4096)
+            .await?;
+        Ok(Self::strip_markdown_code_fences(&raw))
+    }
+
+    /// Realiza chamada direta de chat completion à API DeepSeek
+    pub async fn chat_completion(
         &self,
         system_msg: &str,
         user_content: &str,
@@ -108,7 +122,61 @@ impl DeepSeekClient {
             .unwrap_or("")
             .to_string();
 
+        crate::llm::telemetry::record_llm_trace(
+            "deepseek",
+            "deepseek-chat",
+            system_msg,
+            user_content,
+            &content,
+        );
+
         Ok(content)
+    }
+
+    /// Remove delimitadores markdown de blocos de código (ex: ```rhai ... ``` ou ```rust ... ```)
+    /// extraindo apenas o código-fonte puro. Remove prosa externa/conversacional caso presente.
+    pub fn strip_markdown_code_fences(content: &str) -> String {
+        if !content.contains("```") {
+            return content.trim().to_string();
+        }
+
+        let mut blocks = Vec::new();
+        let mut rest = content;
+
+        while let Some(start) = rest.find("```") {
+            let after_fence = &rest[start + 3..];
+            // Pula a linha do identificador da linguagem (ex: "rhai\n", "rust\n")
+            let code_start = if let Some(newline) = after_fence.find('\n') {
+                &after_fence[newline + 1..]
+            } else {
+                let non_alpha = after_fence
+                    .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                    .unwrap_or(0);
+                &after_fence[non_alpha..]
+            };
+
+            if let Some(end) = code_start.find("```") {
+                let code = code_start[..end].trim();
+                if !code.is_empty() {
+                    blocks.push(code);
+                }
+                rest = &code_start[end + 3..];
+            } else {
+                let code = code_start.trim();
+                if !code.is_empty() {
+                    blocks.push(code);
+                }
+                break;
+            }
+        }
+
+        if !blocks.is_empty() {
+            blocks.join("\n\n")
+        } else if content.contains("```") {
+            String::new()
+        } else {
+            content.trim().to_string()
+        }
     }
 
     /// Schema JSON alinhado com BattleGrid (Grid Quadrado: x, y, squares)
@@ -317,5 +385,95 @@ impl DeepSeekClient {
 
         let parsed_regions: Value = serde_json::from_str(content_str)?;
         Ok(parsed_regions)
+    }
+}
+
+/// Função utilitária standalone para remoção de code fences
+pub fn strip_markdown_code_fences(content: &str) -> String {
+    DeepSeekClient::strip_markdown_code_fences(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_markdown_code_fences_clean_code() {
+        let code = "fn run_tests() {\n    assert(true);\n}";
+        assert_eq!(strip_markdown_code_fences(code), code);
+    }
+
+    #[test]
+    fn test_strip_markdown_code_fences_rhai_tag() {
+        let raw = "```rhai\nfn run_tests() {\n    assert(true);\n}\n```";
+        assert_eq!(strip_markdown_code_fences(raw), "fn run_tests() {\n    assert(true);\n}");
+    }
+
+    #[test]
+    fn test_strip_markdown_code_fences_rust_tag() {
+        let raw = "```rust\nfn test_foo() {}\n```";
+        assert_eq!(strip_markdown_code_fences(raw), "fn test_foo() {}");
+    }
+
+    #[test]
+    fn test_strip_markdown_code_fences_no_lang_tag() {
+        let raw = "```\nfn run_tests() {}\n```";
+        assert_eq!(strip_markdown_code_fences(raw), "fn run_tests() {}");
+    }
+
+    #[test]
+    fn test_strip_markdown_code_fences_with_surrounding_prose() {
+        let raw = "Here is the test code:\n```rhai\nfn run_tests() {\n    assert(1 == 1);\n}\n```\nHope this helps!";
+        assert_eq!(strip_markdown_code_fences(raw), "fn run_tests() {\n    assert(1 == 1);\n}");
+    }
+
+    #[test]
+    fn test_strip_markdown_code_fences_multiple_blocks() {
+        let raw = "Block 1:\n```rhai\nfn helper() { 1 }\n```\nBlock 2:\n```rhai\nfn run_tests() { helper(); }\n```";
+        assert_eq!(
+            strip_markdown_code_fences(raw),
+            "fn helper() { 1 }\n\nfn run_tests() { helper(); }"
+        );
+    }
+
+    #[test]
+    fn test_strip_markdown_code_fences_unclosed() {
+        let raw = "```rhai\nfn incomplete() {";
+        assert_eq!(strip_markdown_code_fences(raw), "fn incomplete() {");
+    }
+
+    #[test]
+    fn test_deepseek_client_custom_base_url() {
+        let client = DeepSeekClient::new("fake-key".to_string(), Some("http://localhost:9999".to_string()));
+        assert_eq!(client.base_url, "http://localhost:9999");
+        assert_eq!(client.api_key, "fake-key");
+    }
+
+    #[tokio::test]
+    async fn test_generate_code_mock_server() {
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": "```rhai\nfn run_tests() {\n    assert(true);\n}\n```"
+                        }
+                    }]
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = DeepSeekClient::new("test-key".to_string(), Some(format!("http://{}", addr)));
+        let result = client.generate_code("system", "prompt").await.unwrap();
+        assert_eq!(result, "fn run_tests() {\n    assert(true);\n}");
     }
 }

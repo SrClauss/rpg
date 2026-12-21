@@ -1,3 +1,4 @@
+use crate::llm::deepseek::DeepSeekClient;
 use crate::llm::gemini::GeminiClient;
 use crate::narrative::skeleton::{AutonomousWorldEvent, NarrativeSkeleton, SkeletonNode, StoryFocus};
 use serde_json::Value;
@@ -6,17 +7,35 @@ use std::str::FromStr;
 
 pub struct SkeletonAgent {
     pub gemini: GeminiClient,
+    pub deepseek: Option<DeepSeekClient>,
 }
 
 impl SkeletonAgent {
     pub fn new(api_key: String) -> Self {
         Self {
             gemini: GeminiClient::new(api_key),
+            deepseek: None,
         }
     }
 
     pub fn with_client(gemini: GeminiClient) -> Self {
-        Self { gemini }
+        Self {
+            gemini,
+            deepseek: None,
+        }
+    }
+
+    pub fn with_clients(gemini: GeminiClient, deepseek: Option<DeepSeekClient>) -> Self {
+        Self { gemini, deepseek }
+    }
+
+    pub fn has_llm(&self) -> bool {
+        crate::llm::is_configured_api_key(&self.gemini.api_key)
+            || self
+                .deepseek
+                .as_ref()
+                .map(|d| crate::llm::is_configured_api_key(&d.api_key))
+                .unwrap_or(false)
     }
 
     /// Gera o Esqueleto Oculto proceduralmente a partir da premissa, estilo, nível de liberdade criativa e foco narrativo (combate vs roleplay vs d20)
@@ -27,6 +46,26 @@ impl SkeletonAgent {
         ai_creative_freedom: &str,
         story_focus: &str,
     ) -> Result<NarrativeSkeleton, Box<dyn Error>> {
+        self.generate_skeleton_with_locale(
+            premise,
+            literary_style,
+            ai_creative_freedom,
+            story_focus,
+            None,
+        )
+        .await
+    }
+
+    /// Gera o Esqueleto Oculto proceduralmente com instrução explícita de idioma (`locale`).
+    pub async fn generate_skeleton_with_locale(
+        &self,
+        premise: &str,
+        literary_style: &str,
+        ai_creative_freedom: &str,
+        story_focus: &str,
+        locale: Option<&str>,
+    ) -> Result<NarrativeSkeleton, Box<dyn Error>> {
+        let lang_instruction = crate::llm::locale_instruction(locale);
         let typed_focus = StoryFocus::from_str(story_focus).unwrap_or(StoryFocus::D20);
         let freedom_directive = match ai_creative_freedom {
             "strict" => "DIRETRIZ DE LIMITAÇÃO CRIATIVA RÍGIDA: A IA NÃO DEVE inventar monstros ou bosses homebrew próprios além dos explicitamente definidos pelo usuário na premissa. Foque estritamente no cânone da premissa e regras oficiais do SRD 5.1. Se não houver monstros fornecidos, use apenas criaturas oficiais e não invente novos bosses.",
@@ -41,7 +80,8 @@ impl SkeletonAgent {
         };
 
         let system_instruction = format!(
-            "Você é o Arquiteto Mestre de Campanhas de RPG D&D 5e (Gemini Flash-Lite). \
+            "{}\n\
+Você é o Arquiteto Mestre de Campanhas de RPG D&D 5e (Gemini Flash-Lite). \
 Sua função é gerar o ESQUELETO NARRATIVO OCULTO que guiará a campanha no servidor, totalmente oculto dos jogadores. \
 ORGANIZAÇÃO EM ARCOS NARRATIVOS E BOSSES: \
 A história DEVE ser dividida em ARCOS NARRATIVOS bem definidos (ex: Arco I, Arco II, Arco III...). Cada arco deve possuir seus atos e eventualmente um Chefe ou Mini-Boss temático para coroar o clímax daquele arco! \
@@ -99,20 +139,97 @@ Você DEVE responder APENAS com um JSON puro (sem markdown, sem explicações), 
       \"legendary_actions\": [\"Passo Rápido (1)\"]
     }}
   ]
-}}", focus_directive, freedom_directive, story_focus);
+}}", lang_instruction, focus_directive, freedom_directive, story_focus);
 
         let prompt = format!(
-            "PREMISSA DA HISTÓRIA:\n{}\n\nESTILO / TOM LITERÁRIO:\n{}\n\nFOCO NARRATIVO SOLICITADO: {}\n\nDivida a campanha em 2 a 4 Arcos dramáticos, com 3 a 5 atos no total e chefes intermediários/finais condizentes com o foco escolhido.",
+            "PREMISSA DA HISTÓRIA (BACKSTORY JÁ OCORRIDA — PROIBIDO REPETIR COMO ATO 1 OU ATO 2):\n{}\n\n\
+ESTILO / TOM LITERÁRIO:\n{}\n\n\
+FOCO NARRATIVO SOLICITADO: {}\n\n\
+REGRAS DE PROGRESSÃO (OBRIGATÓRIAS):\n\
+1. Todos os eventos narrados na premissa acima JÁ ACONTECERAM antes da campanha começar. O Ato 1 DEVE começar a partir das CONSEQUÊNCIAS imediatas do final da premissa, nunca reencenar os mesmos fatos.\n\
+2. PROÍBA clichês anglo-saxões reciclados (Oakhaven, Vane, Valerius, Hodor) e bosses abstratos genéricos.\n\
+3. Mantenha eventos autônomos do mundo acontecendo por dinâmica própria.\n\n\
+Divida a campanha em 2 a 4 Arcos dramáticos, com 3 a 5 atos no total e chefes intermediários/finais condizentes com o foco escolhido.",
             premise, literary_style, story_focus
         );
 
-        let response = match self.gemini.generate_narrative(&prompt, &system_instruction).await {
+        let mut response = match crate::llm::generate_json_resilient(
+            &self.gemini,
+            self.deepseek.as_ref(),
+            &prompt,
+            &system_instruction,
+        )
+        .await
+        {
             Ok(res) => res,
             Err(e) => {
-                eprintln!("[SKELETON_AGENT] Aviso ao chamar Gemini API: {}. Usando geração procedural offline de contingência.", e);
+                eprintln!("[SKELETON_AGENT] Aviso ao chamar LLM (Gemini/DeepSeek): {}. Usando geração procedural offline de contingência.", e);
                 return Ok(Self::generate_fallback_skeleton(premise, literary_style));
             }
         };
+
+        // Dobradinha Editorial (Gemini -> DeepSeek Revisor -> Gemini Reescrita quando reprovado)
+        if let Some(ds) = self.deepseek.as_ref() {
+            if crate::llm::is_configured_api_key(&ds.api_key) {
+                let review_sys = "Você é o Editor-Chefe DeepSeek (Dobradinha) revisando um esqueleto de campanha D&D 5e. \
+Responda APENAS JSON puro: {\"approved\": true/false, \"premise_repetition\": true/false, \"issues\": [\"...\"]}. \
+REGRA FUNDAMENTAL: o Prólogo DEVE sempre expandir e preservar fielmente os fatos da premissa do usuário (nunca critique ou mande remover a premissa do prólogo). \
+Apenas sinalize `premise_repetition: true` se o Ato 1/2 repetir como missão jogável algo que já se encerrou no prólogo. \
+Também reprove clichês anglo-saxões (Oakhaven, Vane, Valerius, Hodor). \
+Se a campanha for de foco 'roleplay' (ou sem combate explícito), NÃO exija bosses de combate — conflitos sociais/dramáticos com `boss_name: null` são o esperado.";
+                let review_user = format!(
+                    "PREMISSA DO USUÁRIO (DEVE SER EXPANDIDA E PRESERVADA NO PRÓLOGO):\n{}\n\nESQUELETO GERADO:\n{}",
+                    premise, response
+                );
+                let review_opt: Option<String> = ds
+                    .chat_completion(review_sys, &review_user, 0.2, 700)
+                    .await
+                    .ok();
+                if let Some(review_raw) = review_opt {
+                    let clean_rev = Self::extract_json(&review_raw);
+                    let rewrite_issues: Option<String> = serde_json::from_str::<Value>(&clean_rev)
+                        .ok()
+                        .and_then(|rev_val| {
+                            let approved = rev_val["approved"].as_bool().unwrap_or(true);
+                            let repeats = rev_val["premise_repetition"].as_bool().unwrap_or(false);
+                            if !approved || repeats {
+                                let issues_text = rev_val["issues"]
+                                    .as_array()
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|v| v.as_str())
+                                            .map(|s| format!("- {}", s))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                    .unwrap_or_default();
+                                Some(issues_text)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(issues_text) = rewrite_issues {
+                        eprintln!("[SKELETON_AGENT] Dobradinha: DeepSeek reprovou o rascunho — reescrevendo com base na crítica.");
+                        let rewrite_prompt = format!(
+                            "{}\n\nRASCUNHO REPROVADO:\n{}\n\nCRÍTICA DO EDITOR (CORRIJA TODOS OS ITENS):\n{}\n\nDevolva apenas o JSON corrigido completo no mesmo formato.",
+                            prompt, response, issues_text
+                        );
+                        if let Ok(rewritten) = crate::llm::generate_json_resilient(
+                            &self.gemini,
+                            self.deepseek.as_ref(),
+                            &rewrite_prompt,
+                            &system_instruction,
+                        )
+                        .await
+                        {
+                            if !rewritten.trim().is_empty() {
+                                response = rewritten;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let clean_json = Self::extract_json(&response);
         let parsed: Result<Value, _> = serde_json::from_str(&clean_json);
@@ -222,9 +339,47 @@ Responda APENAS com um JSON puro:
             current_act.act_number, current_act.title, current_act.expected_milestones, scene_summary, current_chapter
         );
 
-        let response = match self.gemini.generate_narrative(&prompt, system_instruction).await {
+        let response = match crate::llm::generate_json_resilient(
+            &self.gemini,
+            self.deepseek.as_ref(),
+            &prompt,
+            system_instruction,
+        )
+        .await
+        {
             Ok(res) => res,
-            Err(_) => return Ok(false),
+            Err(_) => {
+                if scene_summary.contains("[DESVIO DE ROTEIRO DETECTADO]") {
+                    let next_num = current_act.act_number + 1;
+                    let adapted = vec![SkeletonNode {
+                        id: format!("act_rep_{}", next_num),
+                        act_number: next_num,
+                        title: "Consequências do Desvio Inesperado".to_string(),
+                        synopsis: format!(
+                            "O rumo da trama mudou radicalmente após o desvio no Ato {}: {}",
+                            current_act.act_number,
+                            scene_summary.chars().take(240).collect::<String>()
+                        ),
+                        expected_milestones: vec![
+                            "Lidar com as repercussões da decisão inesperada".to_string(),
+                            "Reconstruir alianças ou enfrentar os novos inimigos revelados".to_string(),
+                        ],
+                        completed: false,
+                        arc_name: Some("Arco Adaptado: Ruptura do Roteiro".to_string()),
+                        arc_number: Some(next_num),
+                        boss_name: current_act.boss_name.clone(),
+                        battle_intensity: Some("Improvisação & Consequência".to_string()),
+                    }];
+                    skeleton.record_corruption(
+                        "Desvio de roteiro detectado nas ações da cena viva (reparo determinístico offline).",
+                        &format!("Ato planejado: {}", current_act.title),
+                        "Atos futuros adaptados às decisões fora do roteiro",
+                        adapted,
+                    );
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
         };
 
         let clean_json = Self::extract_json(&response);
@@ -235,7 +390,7 @@ Responda APENAS com um JSON puro:
 
                 if let Some(acts) = v["new_remaining_acts"].as_array() {
                     for (i, act) in acts.iter().enumerate() {
-                        let act_number = (skeleton.current_act_index + 1 + i) as u32;
+                        let act_number = current_act.act_number + 1 + (i as u32);
                         new_acts.push(SkeletonNode {
                             id: format!("act_rep_{}", act_number),
                             act_number,
@@ -285,12 +440,30 @@ Responda APENAS com um JSON puro:
 
     fn generate_fallback_skeleton(premise: &str, literary_style: &str) -> NarrativeSkeleton {
         let mut s = NarrativeSkeleton::new(premise, literary_style);
+        let custom_monsters =
+            crate::llm::campaign_presets::CampaignPresets::get_custom_monsters(&premise.to_lowercase());
+        s.homebrew_bosses = custom_monsters.clone();
+
+        let boss_2 = custom_monsters
+            .first()
+            .and_then(|m| m["name"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Capataz das Profundezas".to_string());
+        let boss_3 = custom_monsters
+            .get(1)
+            .or_else(|| custom_monsters.first())
+            .and_then(|m| m["name"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Antagonista Supremo".to_string());
 
         s.expected_acts.push(SkeletonNode {
             id: "act_1".to_string(),
             act_number: 1,
             title: "O Chamado e a Primeira Fenda".to_string(),
-            synopsis: format!("Apresentação do conflito inicial fundamentado em: {}", premise),
+            synopsis: format!(
+                "Consequências imediatas da premissa ({}): {}",
+                literary_style, premise
+            ),
             expected_milestones: vec![
                 "Reconhecimento das primeiras anomalias ou ameaças".to_string(),
                 "Encontro inicial com habitantes ou forças locais".to_string(),
@@ -307,7 +480,10 @@ Responda APENAS com um JSON puro:
             id: "act_2".to_string(),
             act_number: 2,
             title: "A Profundidade do Abismo".to_string(),
-            synopsis: "Revelação de forças ocultas e escalada das apostas pessoais da party.".to_string(),
+            synopsis: format!(
+                "Escalada das tensões e confrontos ligados a '{}' ({}).",
+                boss_2, literary_style
+            ),
             expected_milestones: vec![
                 "Infiltração ou confronto em território hostil".to_string(),
                 "Descoberta de segredo sobre os bastidores da região".to_string(),
@@ -316,7 +492,7 @@ Responda APENAS com um JSON puro:
             completed: false,
             arc_name: Some("Arco II: A Masmorra e a Queda".to_string()),
             arc_number: Some(2),
-            boss_name: Some("Capataz das Profundezas".to_string()),
+            boss_name: Some(boss_2),
             battle_intensity: Some("Masmorra & Combate Tático".to_string()),
         });
 
@@ -324,7 +500,10 @@ Responda APENAS com um JSON puro:
             id: "act_3".to_string(),
             act_number: 3,
             title: "O Clímax e a Resolução do Destino".to_string(),
-            synopsis: "Confronto definitivo e determinação do novo equilíbrio das terras.".to_string(),
+            synopsis: format!(
+                "Confronto definitivo contra {} e determinação do novo equilíbrio das terras ({}).",
+                boss_3, literary_style
+            ),
             expected_milestones: vec![
                 "Batalha crucial ou negociação de vida e morte".to_string(),
                 "Destino final das entidades e sobreviventes".to_string(),
@@ -332,7 +511,7 @@ Responda APENAS com um JSON puro:
             completed: false,
             arc_name: Some("Arco III: O Confronto Final".to_string()),
             arc_number: Some(3),
-            boss_name: Some("Antagonista Supremo".to_string()),
+            boss_name: Some(boss_3),
             battle_intensity: Some("Combate Épico & Clímax".to_string()),
         });
 
@@ -441,10 +620,17 @@ Entregue APENAS um JSON puro no seguinte formato (subclass_overrides, custom_spe
             premise, literary_style, dramatic_slider
         );
 
-        let raw = match self.gemini.generate_narrative(&prompt, system_instruction).await {
+        let raw = match crate::llm::generate_json_resilient(
+            &self.gemini,
+            self.deepseek.as_ref(),
+            &prompt,
+            system_instruction,
+        )
+        .await
+        {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("[SKELETON_AGENT] Erro na API Gemini para análise de premissa: {}. Usando fallback determinístico.", e);
+                eprintln!("[SKELETON_AGENT] Erro na LLM para análise de premissa: {}. Usando fallback determinístico.", e);
                 return Ok(Self::deterministic_premise_analysis(premise, dramatic_slider));
             }
         };
@@ -828,6 +1014,124 @@ Entregue APENAS um JSON puro no seguinte formato (subclass_overrides, custom_spe
             }
         }
         normalized
+    }
+
+    /// Avalia via IA se o grupo de heróis selecionado atende aos requisitos narrativos/temáticos
+    /// da campanha, ou sugere uma adaptação de lore para encaixar o grupo na história.
+    pub async fn evaluate_party_requirements(
+        &self,
+        premise: &str,
+        requirements: &[String],
+        party_heroes: &[Value],
+    ) -> Result<Value, Box<dyn Error>> {
+        let system_instruction = "Você é o Mestre Consultor de Campanha e Guardião da Lore (D&D 5e). \
+Sua missão é avaliar o GRUPO DE HERÓIS selecionado pelos jogadores contra a PREMISSA e os REQUISITOS DA CAMPANHA. \
+IMPORTANTE: \
+- Não seja rigidamente determinístico quando a criatividade resolver: avalie intenção, arquétipo, patrono, classe, raça e conceito. \
+- Se um requisito exigir algo específico (ex.: 'Bruxo com pacto com Mumm-Ra', 'Membro da guarda real', 'Alguém capaz de conjurar cura') e o grupo atender, marque `fulfilled: true`. \
+- Se o grupo NÃO atender exatamente ao requisito, marque `fulfilled: false`, liste o que falta em `missing_or_mismatched`, e OBRIGATORIAMENTE proponha em `lore_adaptation` uma adaptação criativa e coerente da lore para encaixar o grupo atual na campanha (ex.: 'Mumm-Ra se manifesta como patrono oculto oferecendo um pacto emergencial ao grupo', ou 'Um NPC aliado assume o papel'). \
+- Se `requirements` estiver vazio, avalie apenas a compatibilidade geral do grupo com a premissa. \
+Entregue APENAS um JSON puro no formato: \
+{ \
+  \"fulfilled\": true, \
+  \"summary\": \"Diagnóstico claro e direto para os jogadores\", \
+  \"missing_or_mismatched\": [], \
+  \"lore_adaptation\": \"\" \
+}";
+
+        let reqs_json = serde_json::to_string_pretty(requirements).unwrap_or_else(|_| "[]".to_string());
+        let party_json = serde_json::to_string_pretty(party_heroes).unwrap_or_else(|_| "[]".to_string());
+
+        let prompt = format!(
+            "PREMISSA DA CAMPANHA:\n\"{}\"\n\nREQUISITOS DA CAMPANHA:\n{}\n\nGRUPO DE HERÓIS SELECIONADO:\n{}",
+            premise, reqs_json, party_json
+        );
+
+        let raw = match crate::llm::generate_json_resilient(
+            &self.gemini,
+            self.deepseek.as_ref(),
+            &prompt,
+            system_instruction,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[SKELETON_AGENT] Erro na LLM ao avaliar grupo: {}. Usando fallback.", e);
+                return Ok(serde_json::json!({
+                    "fulfilled": true,
+                    "summary": "Avaliação automática indisponível no momento; o grupo está liberado para iniciar.",
+                    "missing_or_mismatched": [],
+                    "lore_adaptation": ""
+                }));
+            }
+        };
+
+        let clean = raw
+            .trim()
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+
+        match serde_json::from_str::<Value>(clean) {
+            Ok(v) => Ok(v),
+            Err(_) => Ok(serde_json::json!({
+                "fulfilled": true,
+                "summary": "Não foi possível interpretar a resposta estruturada da IA; o grupo está liberado.",
+                "missing_or_mismatched": [],
+                "lore_adaptation": ""
+            })),
+        }
+    }
+
+    /// Lê uma caixa de texto livre com múltiplas homebrews (subclasses/patronos, magias,
+    /// monstros/chefes e regras da casa), revisa/balanceia para D&D 5e e retorna tudo estruturado em lote.
+    pub async fn parse_and_review_homebrew_batch(
+        &self,
+        raw_text: &str,
+    ) -> Result<Value, Box<dyn Error>> {
+        let system_instruction = "Você é o Revisor e Arquiteto de Regras D&D 5e (SRD 5.1). \
+O usuário enviará um TEXTO LIVRE contendo várias homebrews misturadas (patronos/subclasses, magias, monstros/chefes, itens ou regras da casa). \
+Sua missão é LER TUDO DE UMA VEZ, revisar o balanceamento para D&D 5e e estruturar em um único JSON: \
+- `review_notes`: breve parecer de revisão e ajustes de equilíbrio feitos. \
+- `subclass_overrides`: lista de `{ parent_class, replaces, name, description, special_ability }`. \
+- `custom_spells`: lista de `{ name, level, classes, school, description }`. \
+- `custom_monsters`: lista de `{ name, type, cr, ac, hp, speed, stats, abilities, actions, description }`. \
+- `house_rules`: lista de strings com regras narrativas ou mecânicas extras. \
+Entregue APENAS JSON puro válido.";
+
+        let prompt = format!("TEXTO DE HOMEBREWS PARA REVISÃO EM LOTE:\n{}", raw_text);
+
+        let raw = match crate::llm::generate_json_resilient(
+            &self.gemini,
+            self.deepseek.as_ref(),
+            &prompt,
+            system_instruction,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => return Err(format!("Erro na LLM ao revisar homebrews: {}", e).into()),
+        };
+
+        let clean = raw
+            .trim()
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+
+        match serde_json::from_str::<Value>(clean) {
+            Ok(v) => Ok(v),
+            Err(_) => Ok(serde_json::json!({
+                "review_notes": "Não foi possível estruturar automaticamente; mantendo texto original como house_rule.",
+                "subclass_overrides": [],
+                "custom_spells": [],
+                "custom_monsters": [],
+                "house_rules": [raw_text]
+            })),
+        }
     }
 }
 

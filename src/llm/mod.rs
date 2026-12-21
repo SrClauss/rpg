@@ -1,7 +1,9 @@
 pub mod campaign_presets;
+pub mod cartographer_agent;
 pub mod deepseek;
 pub mod environment_agent;
 pub mod gemini;
+pub mod npc_catalog;
 pub mod orchestrator;
 pub mod rhai_tdd_orchestrator;
 pub mod scene_closer;
@@ -9,6 +11,7 @@ pub mod skeleton_agent;
 pub mod telemetry;
 
 pub use campaign_presets::CampaignPresets;
+pub use cartographer_agent::CartographerAgent;
 pub use deepseek::DeepSeekClient;
 pub use environment_agent::{EnvironmentAgent, EnvironmentTurnOutput};
 pub use gemini::GeminiClient;
@@ -85,6 +88,48 @@ pub fn build_literary_voice_directive(literary_style: &str) -> String {
     if style.is_empty() {
         return "VOZ LITERÁRIA: Escreva em prosa literária coesa e evocativa em Português do Brasil, evitando clichês genéricos de fantasia anglo-saxã (como Oakhaven, Vane, Valerius).".to_string();
     }
+
+    // Separa os dois eixos quando enviados juntos: "<Voz Literária> | Cenário: <Gênero/Ambientação>"
+    let (voice_part, setting_part) = match style.split_once(" | Cenário: ") {
+        Some((v, s)) => (v.trim(), Some(s.trim()).filter(|x| !x.is_empty())),
+        None => (style, None),
+    };
+
+    // Tenta localizar a diretriz artesanal completa no catálogo author_voices.json
+    let author_query = voice_part.split('—').next().unwrap_or(voice_part).trim();
+    let matched_voice = crate::narrative::author_voices::get_by_id(voice_part)
+        .or_else(|| crate::narrative::author_voices::get_by_id(author_query))
+        .or_else(|| {
+            if author_query.len() >= 3 {
+                crate::narrative::author_voices::search_voices(Some(author_query), None, None, 1)
+                    .into_iter()
+                    .find(|m| m.score >= 10)
+                    .map(|m| m.voice)
+            } else {
+                None
+            }
+        });
+
+    let setting_block = setting_part
+        .map(|s| {
+            format!(
+                "\nAMBIENTAÇÃO / GÊNERO DO CENÁRIO (OBRIGATÓRIO): \"{}\"\n\
+REGRA DE ADAPTAÇÃO: Mantenha a voz, cadência e estrutura do autor acima, mas traduza todas as metáforas, objetos e vocabulário para a época e o gênero \"{}\". Proíba anacronismos (ex.: em cenários medievais/fantasia, não use 'terminal', 'córtex', 'automatizado', 'bloco de notas' ou 'dados residuais').",
+                s, s
+            )
+        })
+        .unwrap_or_default();
+
+    if let Some(voice) = matched_voice {
+        return format!(
+            "VOZ LITERÁRIA OBRIGATÓRIA (ESTILO INSPIRADO EM \"{}\" — {} / {}):\n\
+RESUMO DO TOM: {}\n\
+DIRETRIZ ARTESANAL: {}{}\n\
+REGRAS ADICIONAIS: Evite repetir a mesma imagem sensorial/olfativa em parágrafos consecutivos e proíba prosa genérica de trailer/RPG ou nomes anglo-saxões reciclados (Oakhaven, Vane, Valerius) quando não combinarem com o estilo.",
+            voice.name, voice.country, voice.tradition, voice.tone_summary, voice.prompt_directive, setting_block
+        );
+    }
+
     format!(
         "VOZ LITERÁRIA OBRIGATÓRIA (ESTILO: \"{style}\"): \
 Adote autenticamente a FORMA literária de \"{style}\", não apenas o tema. \

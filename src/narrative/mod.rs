@@ -1,3 +1,4 @@
+pub mod author_voices;
 pub mod chronicle;
 pub mod entity_store;
 pub mod living_scene;

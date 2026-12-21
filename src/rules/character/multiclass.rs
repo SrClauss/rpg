@@ -39,13 +39,16 @@ pub fn check_multiclass_prerequisites(
     }
 }
 
-/// Valida se uma entidade pode fazer multiclasse em uma nova classe (valida tanto a classe atual quanto a nova)
+/// Valida se uma entidade pode fazer multiclasse em uma nova classe (valida todas as classes atuais e a nova)
 pub fn can_multiclass_into(entity: &Entity, target_class: &ClassVariant) -> Result<(), String> {
-    // 1. Deve satisfazer a classe atual
-    if let Some(primary) = entity.classes.first() {
-        check_multiclass_prerequisites(&entity.attributes, primary)?;
+    let mut checked_names: Vec<&str> = Vec::new();
+    for existing in &entity.classes {
+        let name = existing.as_trait().get_name();
+        if !checked_names.contains(&name) {
+            check_multiclass_prerequisites(&entity.attributes, existing)?;
+            checked_names.push(name);
+        }
     }
-    // 2. Deve satisfazer a classe alvo
     check_multiclass_prerequisites(&entity.attributes, target_class)?;
     Ok(())
 }

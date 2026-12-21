@@ -10,10 +10,10 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
 use crate::api::helpers::{
-    build_player_entity_from_sheet, build_player_participant,
+    apply_starting_level_scaling, build_player_entity_from_sheet, build_player_participant,
     ensure_tactical_scene_hydrated, ensure_tactical_scene_hydrated_with_context,
-    expand_and_build_npc_participants_with_options, hydrate_campaign_active_scene,
-    resolve_racial_speed_ft, validate_host_or_solo_permission,
+    expand_and_build_npc_participants_with_options, extract_homebrew_player_conditions,
+    hydrate_campaign_active_scene, resolve_racial_speed_ft, validate_host_or_solo_permission,
 };
 use crate::api::models::{
     AddLocalPlayerRequest, AnalyzePremiseRequest, ConcludeCampaignRequest, CreateCampaignRequest,
@@ -21,7 +21,7 @@ use crate::api::models::{
     StartFirstSceneRequest, SyncPartyRequest,
 };
 use crate::api::scene::generate_and_hydrate_act_scene;
-use crate::api::state::{extract_bearer_token, get_turn_lock, ServerState};
+use crate::api::state::{broadcast_room_event, extract_bearer_token, get_turn_lock, ServerState};
 use crate::llm::skeleton_agent::SkeletonAgent;
 use crate::narrative::chronicle::{ChronicleEntry, ChronicleEntryType};
 use crate::narrative::entity_store::{EntityDndStats, EntityType, WorldEntitySheet};
@@ -264,7 +264,7 @@ pub fn create_demo_campaign_state(campaign_id: &str, room_code: &str) -> Campaig
         title: Some("Emboscada na Floresta Sussurrante".to_string()),
         origin: Some("ready_made".to_string()),
         style: Some("balanced".to_string()),
-        mode: Some("group".to_string()),
+        mode: Some("solo".to_string()),
         world_briefing: Some(WorldBriefing {
             public_premise: "Emboscada na Floresta Sussurrante".to_string(),
             world_setting: "Trilha das Sombras no Bosque dos Pinheiros, região fronteiriça tomada por saqueadores.".to_string(),
@@ -350,6 +350,7 @@ fn build_world_briefing(
     literary_style: &str,
     style: &str,
     existing: Option<WorldBriefing>,
+    skeleton: Option<&NarrativeSkeleton>,
 ) -> WorldBriefing {
     if let Some(b) = existing {
         return b;
@@ -367,11 +368,21 @@ fn build_world_briefing(
         clean_premise
     };
 
-    let tone_desc = match style {
-        "roleplay" => "Diplomacia, segredos de corte e escolhas morais moldam o destino do reino.",
-        "combat" => "Fronteiras sitiadas e masmorras hostis exigem aço, tática e bravura.",
-        _ => "Alianças frágeis, mistérios antigos e combates decisivos dividem as facções locais.",
-    };
+    let tone_desc = skeleton
+        .and_then(|s| s.current_act())
+        .map(|a| {
+            let first = a.synopsis.split('.').next().unwrap_or(&a.synopsis).trim();
+            if first.is_empty() {
+                a.title.clone()
+            } else {
+                format!("{}.", first.trim_end_matches('.'))
+            }
+        })
+        .unwrap_or_else(|| match style {
+            "roleplay" => "Diplomacia, segredos de corte e escolhas morais moldam o destino do reino.".to_string(),
+            "combat" => "Fronteiras sitiadas e masmorras hostis exigem aço, tática e bravura.".to_string(),
+            _ => "Alianças frágeis, mistérios antigos e combates decisivos dividem as facções locais.".to_string(),
+        });
 
     let world_setting = format!(
         "Cenário de {} ({}). {}",
@@ -380,19 +391,42 @@ fn build_world_briefing(
         tone_desc
     );
 
-    let active_conflicts = match style {
-        "roleplay" => vec![
-            "Disputa velada entre casas nobres e guildas de informação".to_string(),
-            "Rumores de traição ameaçam o tratado de paz local".to_string(),
-        ],
-        "combat" => vec![
-            "Forças hostis avançam sobre os postos avançados da fronteira".to_string(),
-            "Relíquias de guerra despertam nas ruínas subterrâneas".to_string(),
-        ],
-        _ => vec![
-            "Equilíbrio instável entre facções rivais e ameaças emergentes".to_string(),
-            "Estradas e santuários antigos guardam segredos disputados".to_string(),
-        ],
+    let derived_conflicts: Vec<String> = skeleton
+        .map(|s| {
+            s.expected_acts
+                .iter()
+                .take(3)
+                .filter_map(|a| {
+                    let t = a.title.trim();
+                    if t.is_empty() {
+                        None
+                    } else if let Some(first_ms) = a.expected_milestones.first().filter(|m| !m.trim().is_empty()) {
+                        Some(format!("{} — {}", t, first_ms.trim()))
+                    } else {
+                        Some(t.to_string())
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let active_conflicts = if !derived_conflicts.is_empty() {
+        derived_conflicts
+    } else {
+        match style {
+            "roleplay" => vec![
+                "Disputa velada entre casas nobres e guildas de informação".to_string(),
+                "Rumores de traição ameaçam o tratado de paz local".to_string(),
+            ],
+            "combat" => vec![
+                "Forças hostis avançam sobre os postos avançados da fronteira".to_string(),
+                "Relíquias de guerra despertam nas ruínas subterrâneas".to_string(),
+            ],
+            _ => vec![
+                "Equilíbrio instável entre facções rivais e ameaças emergentes".to_string(),
+                "Estradas e santuários antigos guardam segredos disputados".to_string(),
+            ],
+        }
     };
 
     WorldBriefing {
@@ -520,61 +554,23 @@ fn parse_manual_skeleton(val: &Value, fallback_premise: &str, fallback_style: &s
 fn build_ready_made_catalog() -> Vec<Value> {
     let mut catalog = vec![
         json!({
-            "id": "preset_roleplay_masquerade",
-            "title": "O Baile das Máscaras de Veludo",
+            "id": "preset_roleplay_shagrila",
+            "title": "A Maldição de Shagrilá",
             "style": "roleplay",
-            "literary_style": "Intriga Cortesã & Mistério",
-            "premise": "Na capital flutuante de Vaeloria, o Arquiduque foi envenenado às vésperas do Grande Baile do Solstício. Cinco facções rivais disputam o selo real entre sussurros, chantagens e pactos secretos.",
+            "literary_style": "Fantasia Sombria em Estilo Saramago",
+            "premise": "O protagonista beija sua esposa e sai de casa com uma missão: achar a fonte do conhecimento infinito, o pomo de Shagrilá. Por meses ele se vê em uma exaustiva investigação para saber as coordenadas exatas da árvore, que de 500 em 500 anos floresce e gera um fruto que, quando comido, dá ao portador a bênção do conhecimento eterno. Depois de vasculhar bibliotecas e consultar astros, ele descobre que o fruto já está maturando, sai em busca, encontra a árvore e come o fruto — de sabor desagradável — mas não sente nada.\n\nVolta para casa para sua família e, no caminho, estranha que o estalajadeiro, sem ser perguntado, diz que tinha um caso amoroso com o padeiro da vila. Em outra parada, ao se aproximar de um guardador de cavalos, ele confessa que rouba constantemente os pertences de seus clientes. Estranhando este surto de sinceridade, o protagonista não leva muito a sério e chega em casa. Quando vai abraçar a esposa, ela confessa que, durante suas viagens, se deitou com vários homens. Atordoado, ele sai de casa e vai ao septo, onde o septão confessa um assassinato quando ainda era jovem, ao estrangular o tio por causa de 3 vacas. As pessoas entregam o que tentam esquecer, voltam ao normal e não lembram de uma palavra. A cada segredo arrancado, uma marca se grava no peito/torso do protagonista.\n\nEsta é a premissa da história e deve fazer parte integral do prólogo da campanha.\n\n[HOMEBREW: Maldição de Shagrilá] Aura persistente (passiva, fora de batalha, sem concentração), alcance de 3 metros ao redor do protagonista. Qualquer personagem que chegue a menos de 3 metros sofre um teste único com 3 dados (SAB, CAR e INT). Se falhar em 2 dos 3, é atingido pela maldição e confessa imediatamente (se tiver) o segredo mais vergonhoso e escondido da sua vida, voltando ao normal sem lembrar do que disse. A rolagem só acontece uma vez por personagem.",
             "world_briefing": {
-                "public_premise": "O Arquiduque de Vaeloria agoniza e todas as grandes casas nobres são suspeitas durante o Grande Baile do Solstício.",
-                "world_setting": "Vaeloria, a Metrópole dos Canais Suspensos, onde máscaras douradas ocultam espiões, diplomatas e guildas arcanas.",
+                "public_premise": "Após comer o fruto da árvore de Shagrilá que floresce a cada 500 anos, o protagonista passa a carregar uma aura involuntária que arranca confissões profundas de qualquer pessoa a menos de 3 metros.",
+                "world_setting": "Fantasia Sombria em Estilo Saramago — estradas poeirentas, vilas sustentadas por pequenas mentiras sociais e capelas sombrias.",
                 "active_conflicts": [
-                    "Conselho das Cinco Casas bloqueia os portões do palácio",
-                    "Guilda dos Espelhos negocia informações sobre o veneno"
+                    "A Maldição de Shagrilá transforma cada encontro em uma confissão involuntária",
+                    "As marcas gravadas no peito/torso aumentam a cada segredo arrancado"
                 ]
             },
             "recommended_party_size": "1-4",
-            "tags": ["roleplay", "intriga", "investigacao", "diplomacia"],
+            "tags": ["roleplay", "misterio", "saramago", "homebrew"],
             "published": true,
-            "source": "preset"
-        }),
-        json!({
-            "id": "preset_balanced_ash_crown",
-            "title": "A Coroa de Cinzas de Valdris",
-            "style": "balanced",
-            "literary_style": "Fantasia Épica",
-            "premise": "Após o colapso da muralha norte de Valdris, antigos selos rúnicos começaram a se partir. Os aventureiros devem negociar com os clãs da fronteira e explorar as criptas vulcânicas antes que o usurpador recupere a Coroa de Cinzas.",
-            "world_briefing": {
-                "public_premise": "Selos ancestrais ruíram na fronteira de Valdris, despertando disputas políticas e monstros sob as montanhas de cinza.",
-                "world_setting": "Reino de Valdris, terra de fortalezas de basalto, ordens de cavaleiros exaustos e ruínas élficas submersas.",
-                "active_conflicts": [
-                    "Clãs da Fronteira recusam enviar tropas sem garantias reais",
-                    "Batedores relatam patrulhas mortas-vivas nas criptas de basalto"
-                ]
-            },
-            "recommended_party_size": "1-5",
-            "tags": ["equilibrada", "exploracao", "fantasia", "combate"],
-            "published": true,
-            "source": "preset"
-        }),
-        json!({
-            "id": "preset_combat_iron_citadel",
-            "title": "O Cerco da Cidadela de Ferro",
-            "style": "combat",
-            "literary_style": "Fantasia Tática & Guerra",
-            "premise": "A legião de autômatos do General Kaelor tomou a Cidadela de Ferro e ativou as forjas de cerco. Uma força-tarefa de elite precisa romper as linhas de defesa, destruir os reatores rúnicos e derrubar o comandante.",
-            "world_briefing": {
-                "public_premise": "A Cidadela de Ferro caiu sob domínio de legiões mecanizadas e ameaça bombardear os vales vizinhos ao amanhecer.",
-                "world_setting": "Cidadela de Ferro, complexo militar de pontes metálicas, fossos de lava e guarnições fortificadas.",
-                "active_conflicts": [
-                    "Vanguarda de autômatos patrulha a ponte externa da cidadela",
-                    "Forjas de cerco aquecem para o ataque final"
-                ]
-            },
-            "recommended_party_size": "1-6",
-            "tags": ["combate", "tatico", "masmorra", "cerco"],
-            "published": true,
-            "source": "preset"
+            "source": "firestore_fallback"
         }),
     ];
 
@@ -595,6 +591,9 @@ fn build_ready_made_catalog() -> Vec<Value> {
                                         .unwrap_or("custom_premise")
                                         .to_string()
                                 });
+                            if catalog.iter().any(|item| item["id"].as_str() == Some(id.as_str())) {
+                                continue;
+                            }
                             let title = val["title"]
                                 .as_str()
                                 .unwrap_or("Campanha Publicada")
@@ -619,6 +618,7 @@ fn build_ready_made_catalog() -> Vec<Value> {
                                 &literary_style,
                                 &style,
                                 existing_briefing,
+                                None,
                             );
 
                             catalog.push(json!({
@@ -1332,6 +1332,7 @@ pub async fn create_campaign(
         &effective_literary_style,
         &effective_style,
         existing_briefing,
+        Some(&hidden_skeleton),
     );
 
     let current_act_number = hidden_skeleton
@@ -1391,6 +1392,16 @@ pub async fn create_campaign(
                     if let Some(fs) = hero.get("fightingStyle") {
                         sheet.custom_flags.insert("fighting_style".to_string(), fs.clone());
                     }
+                    let has_explicit_hp = hero["vitals"]
+                        .get("hpMax")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v > 0)
+                        .unwrap_or(false);
+                    let hero_lvl = hero["level"]
+                        .as_u64()
+                        .map(|v| (v as u8).clamp(1, 20))
+                        .unwrap_or(effective_starting_level);
+                    apply_starting_level_scaling(&mut sheet, &slot.class_name, hero_lvl, !has_explicit_hp);
                     let _ = entity_store.save_player_entity(&sheet);
                 } else {
                     let hero_race = hero["race"].as_str().unwrap_or("Humano").to_string();
@@ -1422,6 +1433,12 @@ pub async fn create_campaign(
                     hero_sheet
                         .custom_flags
                         .insert("full_sheet".to_string(), hero.clone());
+                    apply_starting_level_scaling(
+                        &mut hero_sheet,
+                        &slot.class_name,
+                        effective_starting_level,
+                        direct_hp.is_none(),
+                    );
                     let _ = entity_store.save_player_entity(&hero_sheet);
                 }
             }
@@ -1439,10 +1456,9 @@ pub async fn create_campaign(
                 .unwrap_or("Monstro Homebrew da Campanha");
             let mut monster_sheet =
                 WorldEntitySheet::new(&m_id, m_name, EntityType::Npc, m_desc);
-            let mut dnd_stats = EntityDndStats::default();
-            dnd_stats.max_hp = m["hp"].as_i64().unwrap_or(100) as i32;
-            dnd_stats.current_hp = dnd_stats.max_hp;
-            dnd_stats.armor_class = m["ac"].as_i64().unwrap_or(15) as i32;
+            let m_hp = m["hp"].as_i64().unwrap_or(100) as i32;
+            let m_ac = m["ac"].as_i64().unwrap_or(15) as i32;
+            let dnd_stats = EntityDndStats::inferred_for_npc(m_name, m_desc, m_hp, m_ac);
             monster_sheet.dnd_stats = Some(dnd_stats);
             monster_sheet
                 .custom_flags
@@ -1725,6 +1741,15 @@ pub async fn select_lobby_heroes(
                 .and_then(|v| v.as_u64())
                 .map(|v| (v as u8).clamp(1, 20))
                 .unwrap_or(starting_level.clamp(1, 20));
+            let explicit_hp = hero
+                .stats
+                .get("hp")
+                .or_else(|| hero.stats.get("max_hp"))
+                .or_else(|| hero.stats.get("hpMax"))
+                .or_else(|| hero.stats.get("vitals").and_then(|v| v.get("hpMax")))
+                .and_then(|v| v.as_i64())
+                .filter(|&v| v > 0);
+            let has_explicit_hp = explicit_hp.is_some();
             let hero_subclass = hero
                 .stats
                 .get("subclass")
@@ -1737,24 +1762,24 @@ pub async fn select_lobby_heroes(
                 "level": hero_level,
                 "subclass": hero_subclass,
                 "vitals": {
-                    "hpMax": hero.stats.get("hp").or_else(|| hero.stats.get("max_hp")).and_then(|v| v.as_i64()).unwrap_or(24),
-                    "hpCurrent": hero.stats.get("hp").or_else(|| hero.stats.get("max_hp")).and_then(|v| v.as_i64()).unwrap_or(24),
+                    "hpMax": explicit_hp.unwrap_or(10),
+                    "hpCurrent": explicit_hp.unwrap_or(10),
                     "armorClass": hero.stats.get("ac").or_else(|| hero.stats.get("armor_class")).and_then(|v| v.as_i64()).unwrap_or(14),
                     "speed": hero_speed,
                 },
                 "abilities": {
-                    "strength": hero.stats.get("str").or_else(|| hero.stats.get("STR")).or_else(|| hero.stats.get("strength")).and_then(|v| v.as_i64()).unwrap_or(12),
-                    "dexterity": hero.stats.get("dex").or_else(|| hero.stats.get("DEX")).or_else(|| hero.stats.get("dexterity")).and_then(|v| v.as_i64()).unwrap_or(12),
-                    "constitution": hero.stats.get("con").or_else(|| hero.stats.get("CON")).or_else(|| hero.stats.get("constitution")).and_then(|v| v.as_i64()).unwrap_or(12),
-                    "intelligence": hero.stats.get("int").or_else(|| hero.stats.get("INT")).or_else(|| hero.stats.get("intelligence")).and_then(|v| v.as_i64()).unwrap_or(10),
-                    "wisdom": hero.stats.get("wis").or_else(|| hero.stats.get("WIS")).or_else(|| hero.stats.get("wisdom")).and_then(|v| v.as_i64()).unwrap_or(10),
-                    "charisma": hero.stats.get("cha").or_else(|| hero.stats.get("CHA")).or_else(|| hero.stats.get("charisma")).and_then(|v| v.as_i64()).unwrap_or(10),
+                    "strength": hero.stats.get("str").or_else(|| hero.stats.get("STR")).or_else(|| hero.stats.get("strength")).or_else(|| hero.stats.get("ability_scores").and_then(|a| a.get("strength"))).and_then(|v| v.as_i64()).unwrap_or(12),
+                    "dexterity": hero.stats.get("dex").or_else(|| hero.stats.get("DEX")).or_else(|| hero.stats.get("dexterity")).or_else(|| hero.stats.get("ability_scores").and_then(|a| a.get("dexterity"))).and_then(|v| v.as_i64()).unwrap_or(12),
+                    "constitution": hero.stats.get("con").or_else(|| hero.stats.get("CON")).or_else(|| hero.stats.get("constitution")).or_else(|| hero.stats.get("ability_scores").and_then(|a| a.get("constitution"))).and_then(|v| v.as_i64()).unwrap_or(12),
+                    "intelligence": hero.stats.get("int").or_else(|| hero.stats.get("INT")).or_else(|| hero.stats.get("intelligence")).or_else(|| hero.stats.get("ability_scores").and_then(|a| a.get("intelligence"))).and_then(|v| v.as_i64()).unwrap_or(10),
+                    "wisdom": hero.stats.get("wis").or_else(|| hero.stats.get("WIS")).or_else(|| hero.stats.get("wisdom")).or_else(|| hero.stats.get("ability_scores").and_then(|a| a.get("wisdom"))).and_then(|v| v.as_i64()).unwrap_or(10),
+                    "charisma": hero.stats.get("cha").or_else(|| hero.stats.get("CHA")).or_else(|| hero.stats.get("charisma")).or_else(|| hero.stats.get("ability_scores").and_then(|a| a.get("charisma"))).and_then(|v| v.as_i64()).unwrap_or(10),
                 }
             });
             if let Some(slots) = hero.stats.get("spellSlots") {
                 payload["spellSlots"] = slots.clone();
             }
-            if let Some(skills) = hero.stats.get("skillProficiencies") {
+            if let Some(skills) = hero.stats.get("skillProficiencies").or_else(|| hero.stats.get("proficient_skills")) {
                 payload["skillProficiencies"] = skills.clone();
             }
             if let Some(saves) = hero.stats.get("savingThrowProficiencies") {
@@ -1787,24 +1812,20 @@ pub async fn select_lobby_heroes(
                     .custom_flags
                     .insert("fighting_style".to_string(), fs.clone());
             }
+            apply_starting_level_scaling(&mut sheet, &hero.class_name, hero_level, !has_explicit_hp);
             let _ = store.save_player_entity(&sheet);
         }
     }
 
-    let channels = state.channels.read().await;
-    if let Some(tx) = channels.get(&room_code) {
-        let _ = tx.send(
-            json!({
-                "type": "LOBBY_UPDATED",
-                "campaign_id": campaign_id,
-                "room_code": room_code,
-                "mode": mode,
-                "lobby_heroes": updated_heroes,
-                "player_slots": updated_slots,
-            })
-            .to_string(),
-        );
-    }
+    let lobby_event = json!({
+        "type": "LOBBY_UPDATED",
+        "campaign_id": campaign_id,
+        "room_code": room_code,
+        "mode": mode,
+        "lobby_heroes": updated_heroes,
+        "player_slots": updated_slots,
+    });
+    broadcast_room_event(&state, &room_code, &lobby_event).await;
 
     (
         StatusCode::OK,
@@ -1852,10 +1873,7 @@ pub async fn send_lobby_chat(
         "timestamp": chrono::Utc::now().to_rfc3339()
     });
 
-    let channels = state.channels.read().await;
-    if let Some(tx) = channels.get(&room_code) {
-        let _ = tx.send(chat_msg.to_string());
-    }
+    broadcast_room_event(&state, &room_code, &chat_msg).await;
 
     (
         StatusCode::OK,
@@ -2003,23 +2021,42 @@ Escreva 100% em Português do Brasil (pt-BR), NUNCA misturando palavras em ingl�
     );
 
     let dense_prologue = if state.skeleton_agent.has_llm() {
-        let prompt = format!(
-            "Campanha: {}\nPremissa: {}\nEstilo: {} ({})\nHeróis escolhidos: {}\nAto 1: {} — {}\nEscreva o prólogo de abertura inserindo estes heróis no mundo e no conflito.",
+        let scene_ctx = format!(
+            "Campanha: {}\nPremissa (ENREDOS E CENAS-CHAVE OBRIGATÓRIOS — dramatize os acontecimentos centrais diretamente no prólogo quando a premissa pedir, NÃO pule como passado já encerrado): {}\nEstilo literário obrigatório: {} ({})\nHeróis escolhidos: {}\nAto 1: {} — {}",
             title, premise, literary_style, style_directive, party_names, current_act_title, current_act_synopsis
         );
-        crate::llm::generate_text_resilient(
-            &state.skeleton_agent.gemini,
-            state.skeleton_agent.deepseek.as_ref(),
-            &prompt,
-            &prologue_system_prompt,
-        )
-        .await
-        .unwrap_or_else(|_| {
-            format!(
-                "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' ({}): {}.",
-                title, party_names, current_act_title, premise, current_act_synopsis
+        let action_prompt = "Escreva o prólogo de abertura dramatizando os momentos-chave da premissa em cena real (com diálogos e consequências) e inserindo estes heróis no conflito, respeitando rigorosamente o estilo literário pedido e evitando clichês.";
+        match state
+            .orchestrator
+            .generate_refined_narrative_with_style(
+                &scene_ctx,
+                action_prompt,
+                None,
+                Some(&literary_style),
             )
-        })
+            .await
+        {
+            Ok(polished) if !polished.trim().is_empty() => polished,
+            _ => {
+                let prompt = format!(
+                    "{}\n{}",
+                    scene_ctx, action_prompt
+                );
+                crate::llm::generate_text_resilient(
+                    &state.skeleton_agent.gemini,
+                    state.skeleton_agent.deepseek.as_ref(),
+                    &prompt,
+                    &prologue_system_prompt,
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    format!(
+                        "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' ({}): {}.",
+                        title, party_names, current_act_title, premise, current_act_synopsis
+                    )
+                })
+            }
+        }
     } else {
         format!(
             "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' para enfrentar o conflito que ameaça o reino: {}.",
@@ -2068,6 +2105,16 @@ Escreva 100% em Português do Brasil (pt-BR), NUNCA misturando palavras em ingl�
                 i,
                 &existing_players,
             ));
+        }
+        if let Some(ref m) = camp_snapshot.manifest {
+            let player_conditions = extract_homebrew_player_conditions(m);
+            if !player_conditions.is_empty() {
+                for p in &mut initial_participants {
+                    for cond in &player_conditions {
+                        p.add_condition(cond);
+                    }
+                }
+            }
         }
 
         let scene_title = req.title.clone().unwrap_or_else(|| match style.as_str() {
@@ -2208,19 +2255,14 @@ Escreva 100% em Português do Brasil (pt-BR), NUNCA misturando palavras em ingl�
         committed
     };
 
-    let channels = state.channels.read().await;
-    if let Some(tx) = channels.get(&room_code) {
-        let _ = tx.send(
-            json!({
-                "type": "SCENE_STARTED",
-                "campaign_id": campaign_id,
-                "room_code": room_code,
-                "style": style,
-                "scene": committed_scene,
-            })
-            .to_string(),
-        );
-    }
+    let start_event = json!({
+        "type": "SCENE_STARTED",
+        "campaign_id": campaign_id,
+        "room_code": room_code,
+        "style": style,
+        "scene": committed_scene,
+    });
+    broadcast_room_event(&state, &room_code, &start_event).await;
 
     (
         StatusCode::OK,
@@ -2374,18 +2416,13 @@ pub async fn conclude_campaign(
         count
     };
 
-    let channels = state.channels.read().await;
-    if let Some(tx) = channels.get(&room_code) {
-        let _ = tx.send(
-            json!({
-                "type": "CAMPAIGN_CONCLUDED",
-                "campaign_id": campaign_id,
-                "room_code": room_code,
-                "epilogue": epilogue,
-            })
-            .to_string(),
-        );
-    }
+    let conclude_event = json!({
+        "type": "CAMPAIGN_CONCLUDED",
+        "campaign_id": campaign_id,
+        "room_code": room_code,
+        "epilogue": epilogue,
+    });
+    broadcast_room_event(&state, &room_code, &conclude_event).await;
 
     (
         StatusCode::OK,
@@ -2491,7 +2528,7 @@ pub async fn join_campaign(
         }
     }
 
-    let (next_player_number, new_player_id, new_player_code, all_slots) = {
+    let (next_player_number, new_player_id, new_player_code, all_slots, starting_level) = {
         let m = match camp.manifest.as_mut() {
             Some(m) => m,
             None => {
@@ -2524,7 +2561,7 @@ pub async fn join_campaign(
 
         m.player_slots.push(new_slot);
         m.player_ids.push(new_player_id.clone());
-        (next_player_number, new_player_id, new_player_code, m.player_slots.clone())
+        (next_player_number, new_player_id, new_player_code, m.player_slots.clone(), m.starting_level.clamp(1, 20))
     };
 
     let _ = camp.save_manifest();
@@ -2537,26 +2574,25 @@ pub async fn join_campaign(
             &format!("Jogador #{} ({})", next_player_number, req.class_name),
         );
         player_sheet.dnd_stats = Some(EntityDndStats::default());
+        player_sheet
+            .custom_flags
+            .insert("class_name".to_string(), json!(req.class_name));
+        apply_starting_level_scaling(&mut player_sheet, &req.class_name, starting_level, true);
         let _ = store.save_player_entity(&player_sheet);
     }
 
     let total_players = all_slots.len();
 
-    let channels = state.channels.read().await;
-    if let Some(tx) = channels.get(&room_code) {
-        let _ = tx.send(
-            json!({
-                "type": "PLAYER_JOINED",
-                "player_id": new_player_id,
-                "player_number": next_player_number,
-                "player_name": req.player_name,
-                "class_name": req.class_name,
-                "total_players": total_players,
-                "player_slots": all_slots
-            })
-            .to_string(),
-        );
-    }
+    let joined_event = json!({
+        "type": "PLAYER_JOINED",
+        "player_id": new_player_id,
+        "player_number": next_player_number,
+        "player_name": req.player_name,
+        "class_name": req.class_name,
+        "total_players": total_players,
+        "player_slots": all_slots
+    });
+    broadcast_room_event(&state, &room_code, &joined_event).await;
 
     (
         StatusCode::OK,
@@ -2618,7 +2654,7 @@ pub async fn add_local_player(
     let campaign_id = camp.campaign_id.clone();
     let room_code = camp.room_code.clone();
 
-    let (player_num, new_id, new_code, all_slots) = {
+    let (player_num, new_id, new_code, all_slots, starting_level) = {
         let m = match camp.manifest.as_mut() {
             Some(m) => m,
             None => {
@@ -2651,7 +2687,7 @@ pub async fn add_local_player(
 
         m.player_slots.push(slot);
         m.player_ids.push(new_id.clone());
-        (player_num, new_id, new_code, m.player_slots.clone())
+        (player_num, new_id, new_code, m.player_slots.clone(), m.starting_level.clamp(1, 20))
     };
 
     let _ = camp.save_manifest();
@@ -2664,6 +2700,10 @@ pub async fn add_local_player(
             &format!("Jogador local #{}: {}", player_num, req.class_name),
         );
         player_sheet.dnd_stats = Some(EntityDndStats::default());
+        player_sheet
+            .custom_flags
+            .insert("class_name".to_string(), json!(req.class_name));
+        apply_starting_level_scaling(&mut player_sheet, &req.class_name, starting_level, true);
         let _ = store.save_player_entity(&player_sheet);
     }
 
@@ -2934,13 +2974,16 @@ pub async fn sync_campaign_party(
         updated_ids.push(player_id);
     }
 
-    if let Some(ref mut m) = camp.manifest {
+    let starting_level = if let Some(ref mut m) = camp.manifest {
         if !updated_ids.is_empty() {
             m.host_player_id = updated_ids[0].clone();
             m.player_ids = updated_ids.clone();
             m.player_slots = updated_slots.clone();
         }
-    }
+        m.starting_level.clamp(1, 20)
+    } else {
+        1
+    };
     let _ = camp.save_manifest();
 
     let mut saved_entities = Vec::new();
@@ -2948,7 +2991,17 @@ pub async fn sync_campaign_party(
         let _ = store.clear_player_entities();
         for (idx, hero) in req.party.iter().enumerate() {
             let slot = &updated_slots[idx];
-            let sheet = build_player_entity_from_sheet(&slot.player_id, slot.player_number, hero);
+            let mut sheet = build_player_entity_from_sheet(&slot.player_id, slot.player_number, hero);
+            let has_explicit_hp = hero["vitals"]
+                .get("hpMax")
+                .and_then(|v| v.as_i64())
+                .map(|v| v > 0)
+                .unwrap_or(false);
+            let hero_lvl = hero["level"]
+                .as_u64()
+                .map(|v| (v as u8).clamp(1, 20))
+                .unwrap_or(starting_level);
+            apply_starting_level_scaling(&mut sheet, &slot.class_name, hero_lvl, !has_explicit_hp);
             let _ = store.save_player_entity(&sheet);
             saved_entities.push(sheet);
         }
@@ -2990,18 +3043,14 @@ pub async fn sync_campaign_party(
         ensure_tactical_scene_hydrated(scene, &saved_entities);
         let _ = camp.save_active_scene();
     }
+    drop(camp);
 
-    let channels = state.channels.read().await;
-    if let Some(tx) = channels.get(&room_code) {
-        let _ = tx.send(
-            json!({
-                "type": "PARTY_SYNCED",
-                "player_slots": updated_slots,
-                "player_entities": saved_entities
-            })
-            .to_string(),
-        );
-    }
+    let sync_event = json!({
+        "type": "PARTY_SYNCED",
+        "player_slots": updated_slots,
+        "player_entities": saved_entities
+    });
+    broadcast_room_event(&state, &room_code, &sync_event).await;
 
     println!(
         ">>> [BACKEND] Party sincronizada na campanha {}: {} herói(s)",
@@ -3148,6 +3197,7 @@ pub async fn list_saved_campaigns(
                                 &manifest.premise,
                                 &manifest.literary_style,
                                 &style,
+                                None,
                                 None,
                             )
                         });
@@ -3400,10 +3450,7 @@ pub async fn send_party_chat(
         "timestamp": chrono::Utc::now().to_rfc3339()
     });
 
-    let channels = state.channels.read().await;
-    if let Some(tx) = channels.get(&room_code) {
-        let _ = tx.send(chat_msg.to_string());
-    }
+    broadcast_room_event(&state, &room_code, &chat_msg).await;
 
     (StatusCode::OK, Json(json!({ "status": "sent" })))
 }
@@ -3450,8 +3497,19 @@ mod tests {
     use crate::llm::{EnvironmentAgent, NarrativeOrchestrator, SkeletonAgent};
     use std::collections::HashMap;
 
-    fn test_server_state() -> ServerState {
-        ServerState {
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_server_state() -> (ServerState, TempDirGuard) {
+        let users_dir = std::env::temp_dir()
+            .join(format!("rpg_campaign_test_users_{}", uuid::Uuid::new_v4()));
+        let guard = TempDirGuard(users_dir.clone());
+        let state = ServerState {
             rooms: Arc::new(RwLock::new(HashMap::new())),
             campaigns: Arc::new(RwLock::new(HashMap::new())),
             channels: Arc::new(RwLock::new(HashMap::new())),
@@ -3459,9 +3517,10 @@ mod tests {
             skeleton_agent: Arc::new(SkeletonAgent::new(String::new())),
             environment_agent: Arc::new(EnvironmentAgent::new(String::new())),
             orchestrator: Arc::new(NarrativeOrchestrator::new(String::new(), String::new())),
-            user_store: Arc::new(UserStore::new("data/users_test")),
+            user_store: Arc::new(UserStore::new(&users_dir.to_string_lossy())),
             db: None,
-        }
+        };
+        (state, guard)
     }
 
     fn cleanup_campaign(campaign_id: &str) {
@@ -3529,16 +3588,15 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         let list = body["campaigns"].as_array().unwrap();
+        assert!(list.iter().any(|c| c["id"] == "preset_roleplay_shagrila"));
         assert!(list.iter().any(|c| c["style"] == "roleplay"));
-        assert!(list.iter().any(|c| c["style"] == "balanced"));
-        assert!(list.iter().any(|c| c["style"] == "combat"));
         assert!(list.iter().any(|c| c["id"] == pub_id));
         assert!(!list.iter().any(|c| c["id"] == unpub_id));
     }
 
     #[tokio::test]
     async fn test_create_campaign_premise_lobby_and_skeleton_hidden() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
         let mut req = base_create_req();
         req.title = Some("Sombras em Valen".to_string());
         req.origin = Some("premise".to_string());
@@ -3594,7 +3652,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_campaign_manual_skeleton_validation() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
 
         let mut bad_req = base_create_req();
         bad_req.origin = Some("skeleton".to_string());
@@ -3626,7 +3684,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_group_lobby_concurrent_hero_selection() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
         let mut req = base_create_req();
         req.origin = Some("ready_made".to_string());
         req.ready_made_id = Some("preset_balanced_ash_crown".to_string());
@@ -3679,7 +3737,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_full_lobby_ws_first_scene_and_conclude_flow() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
 
         let mut req = base_create_req();
         req.origin = Some("ready_made".to_string());
@@ -3785,7 +3843,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_act_scene_transitions_turn_guard_and_defeat_floor() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
 
         let mut req = base_create_req();
         req.origin = Some("ready_made".to_string());
@@ -3919,7 +3977,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_roleplay_style_non_hostile_social_npcs_and_full_campaign_completion() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
 
         let mut req = base_create_req();
         req.origin = Some("ready_made".to_string());
@@ -4009,7 +4067,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_group_multiplayer_host_rbac_on_scene_next_and_conclude() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
 
         let mut req = base_create_req();
         req.origin = Some("ready_made".to_string());
@@ -4171,7 +4229,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_saved_campaigns_isolated_by_user() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
         let (user_a, _, _) = state
             .user_store
             .register("alpha_iso_2026@gmail.com", "User Alpha", "StrongPass1!", None)
@@ -4227,7 +4285,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dwarf_speed_neutral_anciano_and_ally_xp() {
-        let state = test_server_state();
+        let (state, _users_guard) = test_server_state();
 
         let mut req = base_create_req();
         req.origin = Some("ready_made".to_string());
@@ -4298,4 +4356,128 @@ mod tests {
 
         cleanup_campaign(&cid);
     }
+
+    #[tokio::test]
+    async fn test_select_lobby_heroes_starting_level_hp_scaling() {
+        let (state, _users_guard) = test_server_state();
+
+        // 1) Starting level 3 campaign: Wizard without hp -> 17; Wizard with explicit hp=20 -> 20
+        let mut req3 = base_create_req();
+        req3.origin = Some("ready_made".to_string());
+        req3.ready_made_id = Some("preset_balanced_ash_crown".to_string());
+        req3.mode = Some("solo".to_string());
+        req3.starting_level = Some(3);
+
+        let (st3, Json(cr3)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req3)).await;
+        assert_eq!(st3, StatusCode::CREATED);
+        let cid3 = cr3["campaign_id"].as_str().unwrap().to_string();
+
+        let sel3 = SelectLobbyHeroesRequest {
+            player_id: None,
+            heroes: vec![
+                crate::api::models::LobbyHeroInput {
+                    hero_id: Some("wiz_def_3".to_string()),
+                    player_id: None,
+                    name: "Elminster".to_string(),
+                    race: "Humano".to_string(),
+                    class_name: "Wizard".to_string(),
+                    avatar_url: None,
+                    stats: json!({ "ac": 12 }),
+                },
+                crate::api::models::LobbyHeroInput {
+                    hero_id: Some("wiz_exp_3".to_string()),
+                    player_id: None,
+                    name: "Khelben".to_string(),
+                    race: "Humano".to_string(),
+                    class_name: "Wizard".to_string(),
+                    avatar_url: None,
+                    stats: json!({ "hp": 20, "ac": 12 }),
+                },
+            ],
+        };
+        assert_eq!(
+            select_lobby_heroes(Path(cid3.clone()), State(state.clone()), Json(sel3))
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        {
+            let arc = state.campaigns.read().await.get(&cid3).unwrap().clone();
+            let camp = arc.read().await;
+            let store = camp.get_entity_store().unwrap();
+            let w_def = store.get_player_entity("wiz_def_3").unwrap().unwrap();
+            assert_eq!(w_def.dnd_stats.as_ref().unwrap().max_hp, 17);
+            assert_eq!(w_def.dnd_stats.as_ref().unwrap().current_hp, 17);
+
+            let w_exp = store.get_player_entity("wiz_exp_3").unwrap().unwrap();
+            assert_eq!(w_exp.dnd_stats.as_ref().unwrap().max_hp, 20);
+            assert_eq!(w_exp.dnd_stats.as_ref().unwrap().current_hp, 20);
+        }
+
+        // 2) Starting level 1 campaign: Wizard without hp -> 7; join_campaign Barbarian -> 12
+        let mut req1 = base_create_req();
+        req1.origin = Some("ready_made".to_string());
+        req1.ready_made_id = Some("preset_balanced_ash_crown".to_string());
+        req1.mode = Some("group".to_string());
+        req1.starting_level = Some(1);
+
+        let (st1, Json(cr1)) =
+            create_campaign(HeaderMap::new(), State(state.clone()), Json(req1)).await;
+        assert_eq!(st1, StatusCode::CREATED);
+        let cid1 = cr1["campaign_id"].as_str().unwrap().to_string();
+        let room1 = cr1["room_code"].as_str().unwrap().to_string();
+
+        let sel1 = SelectLobbyHeroesRequest {
+            player_id: None,
+            heroes: vec![crate::api::models::LobbyHeroInput {
+                hero_id: Some("wiz_def_1".to_string()),
+                player_id: None,
+                name: "Aprendiz".to_string(),
+                race: "Humano".to_string(),
+                class_name: "Wizard".to_string(),
+                avatar_url: None,
+                stats: json!({ "ac": 12 }),
+            }],
+        };
+        assert_eq!(
+            select_lobby_heroes(Path(cid1.clone()), State(state.clone()), Json(sel1))
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        let (st_join, Json(joined)) = join_campaign(
+            State(state.clone()),
+            Json(crate::api::models::JoinCampaignRequest {
+                campaign_id: Some(cid1.clone()),
+                room_code: room1,
+                player_name: "Conan".to_string(),
+                class_name: "Barbarian".to_string(),
+                player_code: None,
+                is_single_terminal: None,
+            }),
+        )
+        .await;
+        assert_eq!(st_join, StatusCode::OK);
+        let barb_id = joined["player_id"].as_str().unwrap().to_string();
+
+        {
+            let arc = state.campaigns.read().await.get(&cid1).unwrap().clone();
+            let camp = arc.read().await;
+            let store = camp.get_entity_store().unwrap();
+            let w_1 = store.get_player_entity("wiz_def_1").unwrap().unwrap();
+            assert_eq!(w_1.dnd_stats.as_ref().unwrap().max_hp, 7);
+            assert_eq!(w_1.dnd_stats.as_ref().unwrap().current_hp, 7);
+
+            let b_1 = store.get_player_entity(&barb_id).unwrap().unwrap();
+            assert_eq!(b_1.dnd_stats.as_ref().unwrap().max_hp, 12);
+            assert_eq!(b_1.dnd_stats.as_ref().unwrap().current_hp, 12);
+        }
+
+        cleanup_campaign(&cid3);
+        cleanup_campaign(&cid1);
+    }
 }
+

@@ -108,6 +108,32 @@ impl Weapon {
         }
     }
 
+    /// Helper para criar um ataque mágico virtual considerando alcance corpo a corpo (<= 5 ft) vs distância
+    pub fn spell_attack_with_range(
+        name: &str,
+        damage_dice: &str,
+        damage_type: DamageType,
+        range_feet: u32,
+    ) -> Self {
+        let category = if range_feet <= 5 {
+            WeaponCategory::SimpleMelee
+        } else {
+            WeaponCategory::SimpleRanged
+        };
+        Self {
+            id: format!("spell_{}", name.to_lowercase().replace(' ', "_")),
+            name: name.to_string(),
+            category,
+            damage_dice: damage_dice.to_string(),
+            damage_type,
+            cost_gp: 0,
+            weight_lb: 0,
+            properties: Vec::new(),
+            magic_bonus: 0,
+            magic_effects: vec![],
+        }
+    }
+
     pub fn has_property(&self, prop: WeaponProperty) -> bool {
         self.properties.contains(&prop)
     }

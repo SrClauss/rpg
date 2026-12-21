@@ -30,8 +30,19 @@ import {
   SRD_RACES,
   computeHeroProgressionStats,
 } from '../data/srdClassProgression';
+import {
+  ABILITY_LABELS,
+  SRD_ALIGNMENTS,
+  SRD_BACKGROUNDS,
+  SRD_CLASS_PROFICIENCIES,
+  SRD_LANGUAGES,
+  SRD_SKILLS,
+  getProficiencyBonus,
+  type AbilityKey,
+} from '../data/srdCharacterSheet';
 import { localizeSrdTerm } from '../data/srdI18n';
 import { ClassLevelUpModal } from '../components/ClassLevelUpModal';
+import { ToneVoicePicker } from '../components/ToneVoicePicker';
 
 const API_BASE =
   (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_URL ||
@@ -104,7 +115,8 @@ export const NewCampaignPage: React.FC = () => {
     searchParams.get('mode') === 'group' ? 'group' : 'solo'
   );
   const [title, setTitle] = useState('');
-  const [literaryStyle, setLiteraryStyle] = useState('Fantasia Épica');
+  const [literaryStyle, setLiteraryStyle] = useState('');
+  const [campaignGenre, setCampaignGenre] = useState('Fantasia Épica');
   const [premise, setPremise] = useState('');
   const [narrativeLocale, setNarrativeLocale] = useState<Locale>(locale);
   const [startingLevel, setStartingLevel] = useState<number>(1);
@@ -139,6 +151,35 @@ export const NewCampaignPage: React.FC = () => {
   const [customScores, setCustomScores] = useState<Record<'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha', number>>(
     SRD_CLASS_RECOMMENDED_SCORES.fighter
   );
+  const [heroAlignment, setHeroAlignment] = useState<string>('TN');
+  const [heroBackground, setHeroBackground] = useState<string>('sage');
+  const [selectedClassSkills, setSelectedClassSkills] = useState<string[]>([]);
+  const [heroLanguages, setHeroLanguages] = useState<string[]>(['Comum']);
+  const [heroTraits, setHeroTraits] = useState<string>('');
+  const [heroIdeals, setHeroIdeals] = useState<string>('');
+  const [heroBonds, setHeroBonds] = useState<string>('');
+  const [heroFlaws, setHeroFlaws] = useState<string>('');
+
+  const profBonus = getProficiencyBonus(startingLevel);
+  const classProf = SRD_CLASS_PROFICIENCIES[hostClass.toLowerCase()] ?? SRD_CLASS_PROFICIENCIES.fighter;
+  const activeBg = SRD_BACKGROUNDS.find((b) => b.id === heroBackground) ?? SRD_BACKGROUNDS[0];
+  const allProficientSkills = Array.from(new Set([...activeBg.skills, ...selectedClassSkills]));
+  const abilityMod = (key: AbilityKey) => Math.floor(((customScores[key] ?? 10) - 10) / 2);
+  const skillBonus = (skillId: string, ability: AbilityKey) =>
+    abilityMod(ability) + (allProficientSkills.includes(skillId) ? profBonus : 0);
+  const passivePerception = 10 + skillBonus('perception', 'wis');
+  const toggleClassSkill = (skillId: string) => {
+    if (activeBg.skills.includes(skillId)) return;
+    setSelectedClassSkills((prev) => {
+      if (prev.includes(skillId)) return prev.filter((id) => id !== skillId);
+      if (prev.length >= classProf.skillCount) return prev;
+      return [...prev, skillId];
+    });
+  };
+  const toggleLanguage = (lang: string) => {
+    if (lang === 'Comum') return;
+    setHeroLanguages((prev) => (prev.includes(lang) ? prev.filter((l) => l !== lang) : [...prev, lang]));
+  };
   const pointBuySpent = Object.values(customScores).reduce(
     (sum, v) => sum + (SRD_POINT_BUY_COSTS[v] ?? 0),
     0
@@ -326,7 +367,7 @@ export const NewCampaignPage: React.FC = () => {
         'Nova Aventura';
       const effectivePremise =
         origin === 'ready_made'
-          ? selectedReadyMade?.premise || premise.trim()
+          ? premise.trim() || selectedReadyMade?.premise || ''
           : premise.trim() || acts.map((a) => `${a.title}: ${a.synopsis}`).join(' | ');
 
       const itemHomebrews = homebrews.filter((h) => h.kind === 'item');
@@ -371,10 +412,14 @@ export const NewCampaignPage: React.FC = () => {
               hpMethod: 'average',
             });
 
+      const combinedLiteraryStyle = literaryStyle.trim()
+        ? `${literaryStyle.trim()} | Cenário: ${campaignGenre.trim() || 'Fantasia Épica'}`
+        : campaignGenre.trim() || 'Fantasia Épica';
+
       const payload: Record<string, unknown> = {
         title: effectiveTitle,
         premise: `${effectivePremise}${itemsBlock}${spellsBlock}`,
-        literary_style: literaryStyle.trim() || 'Fantasia Épica',
+        literary_style: combinedLiteraryStyle,
         origin,
         style,
         mode,
@@ -390,6 +435,18 @@ export const NewCampaignPage: React.FC = () => {
             class_name: hostClass,
             level: effectiveHostStats.level,
             subclass: effectiveHostStats.subclass,
+            alignment: heroAlignment,
+            background: heroBackground,
+            languages: heroLanguages,
+            skills: allProficientSkills,
+            proficiencies: allProficientSkills,
+            savingThrows: classProf.savingThrows,
+            passivePerception,
+            proficiencyBonus: profBonus,
+            personalityTraits: heroTraits.trim(),
+            ideals: heroIdeals.trim(),
+            bonds: heroBonds.trim(),
+            flaws: heroFlaws.trim(),
             vitals: {
               hpMax: effectiveHostStats.hp,
               hpCurrent: effectiveHostStats.hp,
@@ -438,7 +495,7 @@ export const NewCampaignPage: React.FC = () => {
       if (origin === 'skeleton') {
         payload.manual_skeleton = {
           premise: effectivePremise,
-          literary_style: literaryStyle.trim() || 'Fantasia Épica',
+          literary_style: combinedLiteraryStyle,
           expected_acts: acts
             .filter((a) => a.title.trim() || a.synopsis.trim())
             .map((a, idx) => ({
@@ -634,13 +691,55 @@ export const NewCampaignPage: React.FC = () => {
                   })}
                 </div>
               )}
+
+              {selectedReadyMade && (
+                <div className="mt-3 p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+                  <div>
+                    <label
+                      htmlFor="wizard-ready-made-premise"
+                      className="block text-xs font-semibold text-slate-200 mb-1"
+                    >
+                      Premissa da Campanha (editável antes de iniciar)
+                    </label>
+                    <textarea
+                      id="wizard-ready-made-premise"
+                      name="readyMadePremise"
+                      rows={5}
+                      value={premise}
+                      onChange={(e) => setPremise(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="wizard-ready-made-genre" className="block text-xs text-slate-300 mb-1">
+                      Gênero / Ambientação do Cenário
+                    </label>
+                    <input
+                      id="wizard-ready-made-genre"
+                      type="text"
+                      list="campaign-genre-options"
+                      value={campaignGenre}
+                      onChange={(e) => setCampaignGenre(e.target.value)}
+                      placeholder="Ex.: Fantasia Medieval Dark, Sci-Fi Hard, Noir Urbano..."
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                  <ToneVoicePicker
+                    id="wizard-ready-made-literary-style"
+                    label="Voz Literária (Autor — como o narrador escreve)"
+                    value={literaryStyle}
+                    onChange={setLiteraryStyle}
+                    userId={user?.id}
+                  />
+                </div>
+              )}
             </div>
           )}
 
           {/* Premise or Skeleton Common Fields */}
           {origin !== 'ready_made' && (
             <div className="space-y-4 pt-2">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
                 <div>
                   <label htmlFor="wizard-campaign-name" className="block text-xs text-slate-300 mb-1">
                     {jt('wizardCampaignName')}
@@ -657,42 +756,59 @@ export const NewCampaignPage: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label htmlFor="wizard-literary-style" className="block text-xs text-slate-300 mb-1">
-                    {jt('wizardLiteraryStyle')}
-                  </label>
-                  <input
-                    id="wizard-literary-style"
-                    name="literaryStyle"
-                    type="text"
-                    value={literaryStyle}
-                    onChange={(e) => setLiteraryStyle(e.target.value)}
-                    placeholder="Fantasia Épica, Dark Fantasy, Mistério..."
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-sky-500"
-                  />
+                  <span className="block text-xs text-slate-300 mb-1">
+                    {jt('wizardNarrativeLocale')}
+                  </span>
+                  <div className="flex gap-2" role="group" aria-label={jt('wizardNarrativeLocale')}>
+                    {(['pt', 'en', 'es'] as Locale[]).map((loc) => (
+                      <button
+                        key={loc}
+                        type="button"
+                        onClick={() => setNarrativeLocale(loc)}
+                        className={`flex-1 px-3 py-2.5 rounded-xl text-xs font-bold uppercase cursor-pointer border ${
+                          narrativeLocale === loc
+                            ? 'bg-sky-600 border-sky-400 text-white'
+                            : 'bg-slate-950 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {loc}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
               <div>
-                <span className="block text-xs text-slate-300 mb-1">
-                  {jt('wizardNarrativeLocale')}
-                </span>
-                <div className="flex gap-2" role="group" aria-label={jt('wizardNarrativeLocale')}>
-                  {(['pt', 'en', 'es'] as Locale[]).map((loc) => (
-                    <button
-                      key={loc}
-                      type="button"
-                      onClick={() => setNarrativeLocale(loc)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold uppercase cursor-pointer border ${
-                        narrativeLocale === loc
-                          ? 'bg-sky-600 border-sky-400 text-white'
-                          : 'bg-slate-950 border-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {loc}
-                    </button>
-                  ))}
-                </div>
+                <label htmlFor="wizard-campaign-genre" className="block text-xs text-slate-300 mb-1">
+                  Gênero / Ambientação do Cenário
+                </label>
+                <input
+                  id="wizard-campaign-genre"
+                  type="text"
+                  list="campaign-genre-options"
+                  value={campaignGenre}
+                  onChange={(e) => setCampaignGenre(e.target.value)}
+                  placeholder="Ex.: Fantasia Medieval Dark, Sci-Fi Hard, Noir Urbano..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-sky-500"
+                />
+                <datalist id="campaign-genre-options">
+                  <option value="Fantasia Épica" />
+                  <option value="Fantasia Medieval Dark" />
+                  <option value="Sci-Fi Hard" />
+                  <option value="Cyberpunk / Noir Urbano" />
+                  <option value="Faroeste" />
+                  <option value="Horror Gótico" />
+                  <option value="Mistério Investigativo" />
+                </datalist>
               </div>
+
+              <ToneVoicePicker
+                id="wizard-literary-style"
+                label="Voz Literária (Autor — como o narrador escreve)"
+                value={literaryStyle}
+                onChange={setLiteraryStyle}
+                userId={user?.id}
+              />
 
               <div>
                 <label htmlFor="wizard-premise" className="block text-xs text-slate-300 mb-1">
@@ -1404,6 +1520,7 @@ export const NewCampaignPage: React.FC = () => {
                     const nextClass = e.target.value;
                     setHostClass(nextClass);
                     setHostProgression(null);
+                    setSelectedClassSkills([]);
                     const preset = SRD_CLASS_RECOMMENDED_SCORES[nextClass.toLowerCase()];
                     if (preset) {
                       setCustomScores({ ...preset });
@@ -1417,6 +1534,214 @@ export const NewCampaignPage: React.FC = () => {
                     </option>
                   ))}
                 </select>
+              </div>
+            </div>
+
+            {/* Ficha Completa D&D 5e (SRD 5.1) — Alinhamento, Antecedente, Salvaguardas, 18 Perícias, Idiomas & Personalidade */}
+            <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-sky-300">
+                  Ficha Completa D&D 5e (SRD 5.1)
+                </h3>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                  <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-amber-300">
+                    Proficiência +{profBonus}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300">
+                    Iniciativa {abilityMod('dex') >= 0 ? `+${abilityMod('dex')}` : abilityMod('dex')}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-emerald-300">
+                    Percepção Passiva {passivePerception}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="wizard-alignment" className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    Alinhamento
+                  </label>
+                  <select
+                    id="wizard-alignment"
+                    value={heroAlignment}
+                    onChange={(e) => setHeroAlignment(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-sky-500"
+                  >
+                    {SRD_ALIGNMENTS.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="wizard-background" className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    Antecedente (Background)
+                  </label>
+                  <select
+                    id="wizard-background"
+                    value={heroBackground}
+                    onChange={(e) => {
+                      const nextBgId = e.target.value;
+                      setHeroBackground(nextBgId);
+                      const nextBg = SRD_BACKGROUNDS.find((b) => b.id === nextBgId);
+                      if (nextBg) {
+                        setSelectedClassSkills((prev) => prev.filter((id) => !nextBg.skills.includes(id)));
+                      }
+                    }}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-sky-500"
+                  >
+                    {SRD_BACKGROUNDS.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.label} (+{b.skills.map((sid) => SRD_SKILLS.find((s) => s.id === sid)?.label ?? sid).join(', ')})
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[10px] text-slate-500 mt-1">{activeBg.summary}</p>
+                </div>
+              </div>
+
+              {/* Proficiências de Classe & Salvaguardas */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-[11px]">
+                <div className="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5">
+                  <div className="font-semibold text-slate-300 mb-1.5">Testes de Resistência (Salvaguardas)</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(['str', 'dex', 'con', 'int', 'wis', 'cha'] as AbilityKey[]).map((ab) => {
+                      const isProf = classProf.savingThrows.includes(ab);
+                      const bonus = abilityMod(ab) + (isProf ? profBonus : 0);
+                      return (
+                        <span
+                          key={ab}
+                          className={`px-2 py-0.5 rounded border font-semibold ${
+                            isProf
+                              ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
+                              : 'bg-slate-950 border-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {ABILITY_LABELS[ab]} {bonus >= 0 ? `+${bonus}` : bonus}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-900/70 border border-slate-800 p-2.5 space-y-1">
+                  <div className="text-slate-300">
+                    <span className="font-semibold text-slate-200">Armaduras:</span> {classProf.armor}
+                  </div>
+                  <div className="text-slate-300">
+                    <span className="font-semibold text-slate-200">Armas:</span> {classProf.weapons}
+                  </div>
+                </div>
+              </div>
+
+              {/* 18 Perícias (Skills) */}
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <span className="text-[11px] font-semibold text-slate-300">
+                    Perícias (Skills) — escolha{' '}
+                    <span className="text-amber-300 font-bold">
+                      {selectedClassSkills.length} / {classProf.skillCount}
+                    </span>{' '}
+                    da classe (+2 do antecedente)
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    Verde = antecedente · Azul = classe
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
+                  {SRD_SKILLS.map((skill) => {
+                    const fromBg = activeBg.skills.includes(skill.id);
+                    const fromClass = selectedClassSkills.includes(skill.id);
+                    const allowedByClass =
+                      classProf.skillPool.length === 0 || classProf.skillPool.includes(skill.id);
+                    const canToggle = !fromBg && allowedByClass && (fromClass || selectedClassSkills.length < classProf.skillCount);
+                    const bonus = skillBonus(skill.id, skill.ability);
+                    return (
+                      <button
+                        key={skill.id}
+                        type="button"
+                        disabled={!canToggle && !fromBg}
+                        onClick={() => toggleClassSkill(skill.id)}
+                        className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg border text-[10px] text-left transition ${
+                          fromBg
+                            ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-200 cursor-default'
+                            : fromClass
+                            ? 'bg-sky-950/70 border-sky-500/70 text-sky-200 cursor-pointer'
+                            : canToggle
+                            ? 'bg-slate-900 border-slate-700 text-slate-300 hover:border-sky-500/50 cursor-pointer'
+                            : 'bg-slate-950/60 border-slate-800/80 text-slate-500 opacity-60 cursor-not-allowed'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {skill.label} <span className="opacity-60">({ABILITY_LABELS[skill.ability]})</span>
+                        </span>
+                        <span className="font-bold shrink-0">{bonus >= 0 ? `+${bonus}` : bonus}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Idiomas */}
+              <div>
+                <div className="text-[11px] font-semibold text-slate-300 mb-1.5">
+                  Idiomas Conhecidos{' '}
+                  <span className="text-[10px] font-normal text-slate-500">
+                    (Comum obrigatório{activeBg.extraLanguages > 0 ? ` · Antecedente concede +${activeBg.extraLanguages}` : ''})
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {SRD_LANGUAGES.map((lang) => {
+                    const active = heroLanguages.includes(lang);
+                    return (
+                      <button
+                        key={lang}
+                        type="button"
+                        onClick={() => toggleLanguage(lang)}
+                        className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold transition ${
+                          active
+                            ? 'bg-amber-950/60 border-amber-500/50 text-amber-200'
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-600'
+                        } ${lang === 'Comum' ? 'cursor-default' : 'cursor-pointer'}`}
+                      >
+                        {lang}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Personalidade (opcional) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                <input
+                  type="text"
+                  value={heroTraits}
+                  onChange={(e) => setHeroTraits(e.target.value)}
+                  placeholder="Traços de personalidade (opcional)"
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                />
+                <input
+                  type="text"
+                  value={heroIdeals}
+                  onChange={(e) => setHeroIdeals(e.target.value)}
+                  placeholder="Ideais (opcional)"
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                />
+                <input
+                  type="text"
+                  value={heroBonds}
+                  onChange={(e) => setHeroBonds(e.target.value)}
+                  placeholder="Vínculos (opcional)"
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                />
+                <input
+                  type="text"
+                  value={heroFlaws}
+                  onChange={(e) => setHeroFlaws(e.target.value)}
+                  placeholder="Defeitos (opcional)"
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-white placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                />
               </div>
             </div>
 

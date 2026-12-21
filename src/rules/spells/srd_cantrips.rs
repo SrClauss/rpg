@@ -79,7 +79,12 @@ pub fn load_cantrips(reg: &mut SpellRegistry) {
         "1 minute",
         true,
         false,
-        SpellEffect::Utility { description: "Você cria até quatro luzes do tamanho de tochas em alcance, fazendo com que pareçam tochas, lanternas ou esferas luminosas que pairam no ar pela duração. Elas iluminam com luz fraca um raio de 10 pés. Como uma ação bônus em seu turno, você pode movê-las até 60 pés para um novo ponto.".to_string() }
+        SpellEffect::EmitLight {
+            bright_ft: 0,
+            dim_ft: 10,
+            sources: 4,
+            movable: true,
+        },
     ));
 
     reg.register_spell(Spell::new(
@@ -158,7 +163,12 @@ pub fn load_cantrips(reg: &mut SpellRegistry) {
         false,
         false,
         SpellEffect::Compound(vec![
-            SpellEffect::Utility { description: "O objeto tocado emite 20 pés de luz brilhante e mais 20 pés de meia luz. Se direcionado a um objeto vestido por criatura hostil, requer SaveThrow.".to_string() },
+            SpellEffect::EmitLight {
+                bright_ft: 20,
+                dim_ft: 20,
+                sources: 1,
+                movable: false,
+            },
             SpellEffect::SaveThrow { save_ability: Ability::Dexterity, half_damage_on_save: false, damage_dice: None, damage_type: None, damage_scaling: None, fail_effect: None }
         ])
     ));

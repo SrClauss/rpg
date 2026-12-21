@@ -68,8 +68,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             armor_class: 15,
             is_dead: false,
             actions_budget: ActionsBudget::default(),
-            position: Some((15, 10)),
+            position: Some((15.0, 10.0)),
             token_role: Some("Rogue".to_string()),
+            token_image: None,
+            sprite_coords: None,
+            active_conditions: Vec::new(),
         },
         TurnParticipant {
             id: "cultist_boss".to_string(),
@@ -84,8 +87,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             armor_class: 13,
             is_dead: false,
             actions_budget: ActionsBudget::default(),
-            position: Some((35, 10)),
+            position: Some((35.0, 10.0)),
             token_role: Some("Boss".to_string()),
+            token_image: None,
+            sprite_coords: None,
+            active_conditions: Vec::new(),
         },
         TurnParticipant {
             id: "skeleton_minion".to_string(),
@@ -100,8 +106,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             armor_class: 13,
             is_dead: false,
             actions_budget: ActionsBudget::default(),
-            position: Some((25, 10)),
+            position: Some((25.0, 10.0)),
             token_role: Some("Inimigo".to_string()),
+            token_image: None,
+            sprite_coords: None,
+            active_conditions: Vec::new(),
         },
     ];
 
@@ -128,6 +137,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         status: "active".to_string(),
         custom_monsters: vec![],
         world_prologue: None,
+        title: None,
+        origin: None,
+        style: None,
+        mode: None,
+        world_briefing: None,
+        lobby_heroes: vec![],
+        epilogue: None,
+        owner_user_id: None,
+        member_user_ids: vec![],
+        starting_level: 1,
     });
 
     println!("\n[ESTADO INICIAL DA CENA VIVA]");

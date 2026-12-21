@@ -49,7 +49,7 @@ pub fn use_item(
                 ref description,
                 save_dc,
                 save_ability: _,
-                condition,
+                ref condition,
             } => {
                 let mut success = true;
                 let summary;
@@ -63,7 +63,7 @@ pub fn use_item(
 
                     if total_save < dc as i32 {
                         success = true;
-                        applied = condition;
+                        applied = condition.clone();
                         summary = format!(
                             "O agente '{}' usou '{}' em '{}'. O alvo FALHOU no teste de salvaguarda (Rolou {} vs CD {}) e recebeu a condição {:?}.",
                             actor_id, w.name, target_id.unwrap_or("Alvo"), total_save, dc, condition

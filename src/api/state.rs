@@ -17,6 +17,7 @@ pub struct ServerState {
     pub environment_agent: Arc<EnvironmentAgent>,
     pub orchestrator: Arc<NarrativeOrchestrator>,
     pub user_store: Arc<UserStore>,
+    pub db: Option<sqlx::SqlitePool>,
 }
 
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -39,4 +40,30 @@ pub async fn get_turn_lock(state: &ServerState, campaign_id: &str) -> Arc<Mutex<
         .entry(campaign_id.to_string())
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
+}
+
+/// Publica um evento da sala tanto no canal WebSocket local quanto no Firebase RTDB (se configurado).
+pub async fn broadcast_room_event(
+    state: &ServerState,
+    room_code: &str,
+    payload: &serde_json::Value,
+) {
+    let serialized = payload.to_string();
+    {
+        let channels = state.channels.read().await;
+        if let Some(tx) = channels.get(room_code) {
+            let _ = tx.send(serialized);
+        }
+    }
+    let fb = crate::firebase::FirebaseClient::global();
+    if fb.config.is_rtdb_enabled() {
+        let fb_clone = fb.clone();
+        let path = format!("rooms/{}/latest_event", room_code);
+        let payload_clone = payload.clone();
+        tokio::spawn(async move {
+            if let Err(e) = fb_clone.rtdb_put(&path, &payload_clone).await {
+                eprintln!("[FIREBASE RTDB] Erro ao publicar evento em {}: {}", path, e);
+            }
+        });
+    }
 }

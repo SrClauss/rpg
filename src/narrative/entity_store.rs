@@ -52,6 +52,95 @@ impl Default for EntityDndStats {
     }
 }
 
+impl EntityDndStats {
+    /// Gera atributos D&D 5e determinísticos e coerentes com o arquétipo/papel do NPC
+    /// em vez de deixar todo mundo com 10/10/10/10/10/10.
+    pub fn inferred_for_npc(name: &str, description: &str, max_hp: i32, armor_class: i32) -> Self {
+        let ctx = format!("{} {}", name, description).to_lowercase();
+        let has_any = |words: &[&str]| words.iter().any(|w| ctx.contains(w));
+
+        let (mut str_v, mut dex_v, mut con_v, int_v, wis_v, cha_v) = if has_any(&[
+            "padre", "sacerdot", "clerig", "clérig", "xama", "xamã", "monge", "septa", "septã",
+            "bispo", "curandeir", "druida", "oracul", "orácul", "pastor", "frade", "freira",
+        ]) {
+            (10, 10, 12, 12, 15, 13)
+        } else if has_any(&[
+            "mago", "feiticeir", "brux", "alquimist", "arquimag", "erudit", "sabio", "sábio",
+            "bibliotec", "estudant", "escriba", "astronom", "astrônom", "professor", "doutor",
+            "mestre arcano", "necromant",
+        ]) {
+            (8, 12, 11, 15, 13, 12)
+        } else if has_any(&[
+            "aura", "maldic", "maldiç", "fenomen", "fenômen", "espectr", "fantasm", "entidade",
+            "orbe", "relíqui", "reliqui",
+        ]) {
+            (8, 12, 12, 15, 16, 14)
+        } else if has_any(&[
+            "ladin", "assassin", "espia", "espiã", "ladra", "ladrã", "batedor", "cacador",
+            "caçador", "arqueir", "bandit", "salteador", "escondid", "contraband", "operador",
+            "sindicat", "informant",
+        ]) {
+            (10, 15, 12, 12, 12, 11)
+        } else if has_any(&[
+            "nobre", "rei", "rainha", "principe", "príncipe", "duque", "conde", "lorde", "lady",
+            "bardo", "diplomat", "mercador", "estalajadeir", "taverneir", "prefeit", "juiz",
+            "conselheir", "embaixad", "emissar", "emissár", "magistrad", "inquisid", "tesoureir",
+            "cartel",
+        ]) {
+            (9, 11, 10, 12, 11, 15)
+        } else if has_any(&[
+            "guerreir", "cavaleir", "paladin", "guarda", "soldad", "capita", "capitã", "barbar",
+            "bárbar", "mercena", "mercená", "ferreir", "gladiad", "comandant", "general", "brut",
+            "capanga", "vigia", "patrulh", "sentinela",
+        ]) {
+            (15, 12, 14, 9, 11, 10)
+        } else if has_any(&[
+            "dragao", "dragão", "demonio", "demônio", "ogro", "troll", "gigant", "lobisomem",
+            "urso", "lobo", "fera", "monstro", "golem", "orc", "goblin", "zumbi", "esquelet",
+            "vampir", "chefe", "boss",
+        ]) {
+            (16, 12, 15, 7, 10, 8)
+        } else {
+            // Aldeão / viajante / figura comum com leve variação coerente com HP/CA
+            (10, 11, 11, 11, 12, 10)
+        };
+
+        // Pequeno ajuste determinístico pelo vigor/equipamento informado (HP e CA)
+        if max_hp >= 80 {
+            str_v = (str_v + 2).min(20);
+            con_v = (con_v + 2).min(20);
+        } else if max_hp >= 40 {
+            con_v = (con_v + 1).min(18);
+        }
+        if armor_class >= 16 {
+            str_v = str_v.max(13);
+        } else if armor_class >= 13 && dex_v < 12 {
+            dex_v = 12;
+        }
+
+        let mut scores = HashMap::new();
+        scores.insert("STR".to_string(), str_v);
+        scores.insert("DEX".to_string(), dex_v);
+        scores.insert("CON".to_string(), con_v);
+        scores.insert("INT".to_string(), int_v);
+        scores.insert("WIS".to_string(), wis_v);
+        scores.insert("CHA".to_string(), cha_v);
+
+        Self {
+            armor_class,
+            max_hp,
+            current_hp: max_hp,
+            temporary_hp: 0,
+            ability_scores: scores,
+            proficiencies: Vec::new(),
+            spell_slots_total: HashMap::new(),
+            spell_slots_used: HashMap::new(),
+            conditions: Vec::new(),
+            class_resources: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TargetSpecificModifier {
     pub target_actor_id: String,
@@ -129,6 +218,34 @@ impl WorldEntitySheet {
         }
 
         (total_dc_adj, dice_mode)
+    }
+
+    pub fn effective_level(&self) -> u8 {
+        self.custom_flags
+            .get("level")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as u8).clamp(1, 20))
+            .unwrap_or(1)
+    }
+
+    pub fn effective_class_name(&self) -> String {
+        self.custom_flags
+            .get("class_name")
+            .or_else(|| self.custom_flags.get("class"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+impl EntityDndStats {
+    pub fn hit_dice_remaining(&self, level: u8) -> u8 {
+        let lvl = level.clamp(1, 20);
+        self.class_resources
+            .get("hit_dice")
+            .copied()
+            .map(|v| v.clamp(0, lvl as i32) as u8)
+            .unwrap_or(lvl)
     }
 }
 

@@ -12,8 +12,12 @@ impl NarrativeOrchestrator {
     pub fn new(gemini_api_key: String, deepseek_api_key: String) -> Self {
         Self {
             gemini: GeminiClient::new(gemini_api_key),
-            deepseek: DeepSeekClient::new(deepseek_api_key, None),
+            deepseek: crate::llm::deepseek_client_from_env(Some(deepseek_api_key)),
         }
+    }
+
+    pub fn with_clients(gemini: GeminiClient, deepseek: DeepSeekClient) -> Self {
+        Self { gemini, deepseek }
     }
 
     pub async fn process_player_action(
@@ -21,14 +25,34 @@ impl NarrativeOrchestrator {
         prompt: &str,
         state: &mut crate::state::CampaignState,
     ) -> Result<String, Box<dyn Error>> {
-        let system_instruction = "Você é o Mestre Narrador de RPG de Mesa (Gemini). Receba a ação do jogador e avance a história de forma imersiva. Se a ação do jogador exigir combate físico, uso de magias de dano ou testes de habilidade/perícia estritos (D&D 5e), você DEVE interromper a sua narração exatamente antes de resolver se deu certo ou errado. Em vez de resolver, emita EXATAMENTE a tag #regras seguida por um bloco JSON contendo 'action' ('skill_check', 'ability_check' ou 'attack'), 'actor', 'skill'/'ability' e opcionalmente 'dc' ou 'target', e NADA MAIS. Exemplo: #regras {\"action\": \"skill_check\", \"skill\": \"Intimidation\", \"actor\": \"Laura\", \"dc\": 14}";
+        self.process_player_action_with_locale(prompt, state, None).await
+    }
 
-        println!("[ORQUESTRADOR] Enviando intenção do jogador para o Gemini...");
-        let narrative = self.gemini.generate_narrative(prompt, system_instruction).await?;
+    pub async fn process_player_action_with_locale(
+        &self,
+        prompt: &str,
+        state: &mut crate::state::CampaignState,
+        locale: Option<&str>,
+    ) -> Result<String, Box<dyn Error>> {
+        let lang_instruction = crate::llm::locale_instruction(locale);
+        let system_instruction = format!(
+            "{}\nVocê é o Mestre Narrador de RPG de Mesa (Gemini). Receba a ação do jogador e avance a história de forma imersiva. Se a ação do jogador exigir combate físico, uso de magias de dano ou testes de habilidade/perícia estritos (D&D 5e), você DEVE interromper a sua narração exatamente antes de resolver se deu certo ou errado. Em vez de resolver, emita EXATAMENTE a tag #regras seguida por um bloco JSON contendo 'action' ('skill_check', 'ability_check' ou 'attack'), 'actor', 'skill'/'ability' e opcionalmente 'dc' ou 'target', e NADA MAIS. Exemplo: #regras {{\"action\": \"skill_check\", \"skill\": \"Intimidation\", \"actor\": \"Laura\", \"dc\": 14}}",
+            lang_instruction
+        );
+
+        println!("[ORQUESTRADOR] Enviando intenção do jogador para LLM (Gemini -> DeepSeek)...");
+        let narrative = crate::llm::generate_text_resilient(
+            &self.gemini,
+            Some(&self.deepseek),
+            prompt,
+            &system_instruction,
+        )
+        .await
+        .map_err(|e| -> Box<dyn Error> { e })?;
         
         if let Some(idx) = narrative.find("#regras") {
             let pure_narrative = &narrative[..idx];
-            println!("\n[GEMINI (Narrador)]: {}", pure_narrative.trim());
+            println!("\n[LLM (Narrador)]: {}", pure_narrative.trim());
             
             let json_part = narrative[idx + 7..].trim();
             let clean_json = json_part.trim_matches('`').trim_start_matches("json").trim();
@@ -41,53 +65,115 @@ impl NarrativeOrchestrator {
             let rules_result = crate::rules::resolver::RulesResolver::resolve(&hook_payload, state);
             println!("[MOTOR RUST] Resultado Mecânico: {}", rules_result);
 
-            println!("[ORQUESTRADOR] Passando para o Pipeline Editorial (Linter DeepSeek + Gemini)...");
+            println!("[ORQUESTRADOR] Passando para o Pipeline Editorial (Linter DeepSeek + Polimento)...");
+            let mut twist_note = String::new();
+            let d20 = rules_result["d20_roll"].as_i64().unwrap_or(0);
+            if rules_result["is_critical"].as_bool() == Some(true) || d20 == 20 {
+                twist_note.push_str("\n[DIRETRIZ DE REVIRAVOLTA CRÍTICA (20 NATURAL)]: Narre um triunfo extraordinário com consequência dramática favorável.");
+            } else if rules_result["is_critical_fail"].as_bool() == Some(true) || d20 == 1 {
+                twist_note.push_str("\n[DIRETRIZ DE FALHA CRÍTICA (1 NATURAL)]: Narre uma complicação dramática imediata sem travar a história.");
+            }
             let scene_context = format!(
-                "Cena em andamento: {}. Resolução determinística de regras em Rust: {}",
+                "Cena em andamento: {}. Resolução determinística de regras em Rust: {}{}",
                 pure_narrative.trim(),
-                rules_result
+                rules_result,
+                twist_note
             );
 
-            let refined_narration = self.generate_refined_narrative(&scene_context, prompt).await?;
+            let refined_narration = self
+                .generate_refined_narrative_with_locale(&scene_context, prompt, locale)
+                .await?;
             return Ok(format!("{}\n\n{}", pure_narrative.trim(), refined_narration.trim()));
         }
 
-        // Se não houve a tag #regras, o Gemini apenas contou uma história normal.
-        println!("\n[GEMINI (Narrador)]: {}", narrative.trim());
+        // Se não houve a tag #regras, apenas contou uma história normal.
+        println!("\n[LLM (Narrador)]: {}", narrative.trim());
         Ok(narrative)
     }
 
     /// Pipeline de Refinamento Editorial em Duas Vias:
-    /// 1. Gemini Flash-Lite gera o primeiro rascunho da cena/narrativa.
+    /// 1. Gemini Flash-Lite (com fallback DeepSeek) gera o primeiro rascunho da cena/narrativa.
     /// 2. DeepSeek V3 atua como Linter Literário/Árbitro de regras, avaliando ritmo, verossimilhança e podando clichês.
-    /// 3. Gemini Flash-Lite reescreve a cena orientado pelas diretrizes críticas, produzindo a narração final definitiva.
+    /// 3. Gemini Flash-Lite (com fallback DeepSeek) reescreve a cena orientado pelas diretrizes críticas.
     pub async fn generate_refined_narrative(
         &self,
         scene_context: &str,
         player_action: &str,
     ) -> Result<String, Box<dyn Error>> {
-        println!("\n[PIPELINE] Passo 1: Gemini Flash-Lite gerando rascunho da cena...");
-        let draft_system = "Você é o Narrador de RPG (Gemini Flash-Lite). Receba a ação do jogador e o contexto da cena e produza um rascunho cinematográfico, sensorial e imersivo.";
+        self.generate_refined_narrative_with_locale(scene_context, player_action, None)
+            .await
+    }
+
+    pub async fn generate_refined_narrative_with_locale(
+        &self,
+        scene_context: &str,
+        player_action: &str,
+        locale: Option<&str>,
+    ) -> Result<String, Box<dyn Error>> {
+        self.generate_refined_narrative_with_style(scene_context, player_action, locale, None)
+            .await
+            .map_err(|e| e as Box<dyn Error>)
+    }
+
+    pub async fn generate_refined_narrative_with_style(
+        &self,
+        scene_context: &str,
+        player_action: &str,
+        locale: Option<&str>,
+        literary_style: Option<&str>,
+    ) -> Result<String, Box<dyn Error + Send + Sync>> {
+        let lang_instruction = crate::llm::locale_instruction(locale);
+        let voice_block = literary_style
+            .map(|s| crate::llm::build_literary_voice_directive(s))
+            .unwrap_or_default();
+        println!("\n[PIPELINE] Passo 1: Gerando rascunho da cena (Gemini -> DeepSeek)...");
+        let draft_system = format!(
+            "{}\n{}\nVocê é o Narrador de RPG. Receba a ação do jogador e o contexto da cena e produza um rascunho cinematográfico, sensorial e imersivo.",
+            lang_instruction, voice_block
+        );
         let draft_prompt = format!(
             "CONTEXTO DA CENA:\n{}\n\nAÇÃO DO JOGADOR:\n{}",
             scene_context, player_action
         );
-        let draft = self.gemini.generate_narrative(&draft_prompt, draft_system).await?;
+        let draft = crate::llm::generate_text_resilient(
+            &self.gemini,
+            Some(&self.deepseek),
+            &draft_prompt,
+            &draft_system,
+        )
+        .await?;
 
         println!("[PIPELINE] Passo 2: DeepSeek V3 atuando como Linter Literário & Regras...");
         let critique_guidelines = format!(
-            "Contexto da campanha: {}. Ação do jogador: {}. Exija eliminação de clichês, foco no subtexto e solidez psicológica.",
-            scene_context, player_action
+            "{}\n{}\nContexto da campanha: {}. Ação do jogador: {}. Exija eliminação de clichês (ex: Oakhaven, Vane, Valerius, Hodor), respeito estrito ao estilo literário pedido, foco no subtexto e solidez psicológica.",
+            lang_instruction, voice_block, scene_context, player_action
         );
-        let critique = self.deepseek.critique_text(&draft, &critique_guidelines).await?;
+        let critique = if crate::llm::is_configured_api_key(&self.deepseek.api_key) {
+            self.deepseek
+                .critique_text(&draft, &critique_guidelines)
+                .await
+                .unwrap_or_else(|_| "Mantenha ritmo coeso, foco sensorial e verossimilhança dramática.".to_string())
+        } else {
+            "Mantenha ritmo coeso, foco sensorial e verossimilhança dramática.".to_string()
+        };
 
-        println!("[PIPELINE] Passo 3: Gemini Flash-Lite polindo e finalizando a narração...");
-        let final_system = "Você é um mestre da ficção narrativa. Reescreva o rascunho anterior aplicando com rigor todas as críticas e diretrizes editoriais fornecidas. Produza o conto/cena definitivo com máxima maturidade, verossimilhança e densidade sensorial.";
+        println!("[PIPELINE] Passo 3: Polindo e finalizando a narração (Gemini -> DeepSeek)...");
+        let final_system = format!(
+            "{}\n{}\nVocê é um mestre da ficção narrativa. Reescreva o rascunho anterior aplicando com rigor todas as críticas e diretrizes editoriais fornecidas. Produza o conto/cena definitivo com máxima maturidade, verossimilhança e densidade sensorial.",
+            lang_instruction, voice_block
+        );
         let final_prompt = format!(
             "RASCUNHO ORIGINAL:\n{}\n\n---\nCRÍTICA E DIRETRIZES DO EDITOR:\n{}\n\nEntregue apenas o texto definitivo final.",
             draft, critique
         );
-        let polished_narrative = self.gemini.generate_narrative(&final_prompt, final_system).await?;
+        let polished_narrative = crate::llm::generate_text_resilient(
+            &self.gemini,
+            Some(&self.deepseek),
+            &final_prompt,
+            &final_system,
+        )
+        .await
+        .unwrap_or(draft);
 
         println!("[PIPELINE] Narração refinada com sucesso!");
         Ok(polished_narrative)
@@ -102,7 +188,7 @@ impl NarrativeOrchestrator {
         raw_premise: &str,
         literary_style: &str,
     ) -> Result<String, Box<dyn Error>> {
-        println!("[PREMISE_REFINER] Passo 1: Gemini elaborando rascunho enriquecido da premissa...");
+        println!("[PREMISE_REFINER] Passo 1: Elaborando rascunho enriquecido da premissa...");
         let draft_system = "Você é um arquiteto narrativo sênior de RPG de mesa e mundos de alta fantasia. \
 Seu objetivo é enriquecer a atmosfera, estilo e tensão da premissa SEM NUNCA CORTAR OU CONDENSAR o conteúdo original. \
 DIRETRIZES DE OURO: \
@@ -115,10 +201,17 @@ DIRETRIZES DE OURO: \
             raw_title, literary_style, raw_premise
         );
 
-        let draft = match self.gemini.generate_narrative(&draft_prompt, draft_system).await {
+        let draft = match crate::llm::generate_text_resilient(
+            &self.gemini,
+            Some(&self.deepseek),
+            &draft_prompt,
+            draft_system,
+        )
+        .await
+        {
             Ok(d) => d,
             Err(e) => {
-                println!("[PREMISE_REFINER] Aviso Gemini rascunho: {}. Mantendo original.", e);
+                println!("[PREMISE_REFINER] Aviso LLM rascunho: {}. Mantendo original.", e);
                 return Ok(raw_premise.to_string());
             }
         };
@@ -128,9 +221,16 @@ DIRETRIZES DE OURO: \
             "Avalie este texto para uma campanha de RPG '{}'. Verifique se todos os arquétipos, regras mecânicas e nomes originais foram preservados fielmente e aponte apenas melhorias de tom e estilo sem pedir cortes de conteúdo.",
             literary_style
         );
-        let critique = self.deepseek.critique_text(&draft, &critique_guidelines).await.unwrap_or_else(|_| "Mantenha todas as seções e arquétipos originais com a máxima imersão.".to_string());
+        let critique = if crate::llm::is_configured_api_key(&self.deepseek.api_key) {
+            self.deepseek
+                .critique_text(&draft, &critique_guidelines)
+                .await
+                .unwrap_or_else(|_| "Mantenha todas as seções e arquétipos originais com a máxima imersão.".to_string())
+        } else {
+            "Mantenha todas as seções e arquétipos originais com a máxima imersão.".to_string()
+        };
 
-        println!("[PREMISE_REFINER] Passo 3: Gemini produzindo versão refinada final...");
+        println!("[PREMISE_REFINER] Passo 3: Produzindo versão refinada final...");
         let final_system = "Você é um editor literário implacável de alta fantasia. \
 Reescreva a premissa aplicando as melhorias estilísticas da crítica editorial. \
 REGRA SUPREMA: NUNCA CORTE CONTEÚDO. Preserve todos os arquétipos de heróis, monstros, sistemas de regras e nomes próprios do documento original. \
@@ -140,7 +240,14 @@ Responda APENAS com o texto completo em português.";
             raw_premise, draft, critique
         );
 
-        let final_premise = self.gemini.generate_narrative(&final_prompt, final_system).await.unwrap_or(draft);
+        let final_premise = crate::llm::generate_text_resilient(
+            &self.gemini,
+            Some(&self.deepseek),
+            &final_prompt,
+            final_system,
+        )
+        .await
+        .unwrap_or(draft);
         println!("[PREMISE_REFINER] Premissa refinada com sucesso pelo processo revisor de IA!");
         Ok(final_premise.trim().to_string())
     }
@@ -205,7 +312,6 @@ Verifique se o script Rhai contém:
 5. Ausência de palavras-chave inválidas ou tipos do Rust incompatíveis com Rhai.
 Forneça correções pontuais e diretas. Se o código já estiver perfeito, responda 'SCRIPT_VALIDO'."#;
 
-        println!("[SPELL_COMPILER] Passo 2: DeepSeek V3 atuando como Linter & Revisor de Sintaxe Rhai...");
         let critique = self
             .deepseek
             .lint_code(&draft, critique_guidelines)

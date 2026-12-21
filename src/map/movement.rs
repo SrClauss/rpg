@@ -40,11 +40,80 @@ pub fn move_token(
     let mut applied_conditions = Vec::new();
     let mut events_log = Vec::new();
 
+    let has_non_noop_step = path.iter().any(|pos| *pos != current_position);
+    if has_non_noop_step {
+        let mover = &grid.tokens[token_idx];
+        let immobilized_reason = if mover.hp <= 0 {
+            Some("Movimento bloqueado: criatura está com 0 PV.".to_string())
+        } else if mover
+            .active_conditions
+            .iter()
+            .any(|c| *c == Condition::Surprised)
+        {
+            Some("Movimento bloqueado: criatura está Surpresa.".to_string())
+        } else if mover
+            .active_conditions
+            .iter()
+            .any(|c| c.is_immobilizing() || c.is_incapacitating())
+        {
+            Some("Movimento bloqueado por condição imobilizante ou incapacitante (deslocamento 0 ft).".to_string())
+        } else {
+            None
+        };
+
+        if let Some(reason) = immobilized_reason {
+            events_log.push(reason.clone());
+            return Ok(MovementResult {
+                token_id: token_id.to_string(),
+                original_position,
+                final_position: current_position,
+                distance_traveled_ft: 0.0,
+                remaining_speed_ft: 0.0,
+                is_halted: true,
+                halt_reason: Some(reason),
+                applied_conditions,
+                events_log,
+            });
+        }
+    }
+
     let path_len = path.len();
 
     for (step_idx, next_pos) in path.into_iter().enumerate() {
         if current_position == next_pos {
             continue;
+        }
+
+        // 0. Condição Amedrontado (Frightened): não pode se aproximar voluntariamente da fonte do medo na LoS
+        if grid.tokens[token_idx]
+            .active_conditions
+            .contains(&Condition::Frightened)
+        {
+            if let Some(ref fear_name) = grid.tokens[token_idx].frightened_of {
+                if let Some(source_token) = grid
+                    .tokens
+                    .iter()
+                    .find(|t| t.hp > 0 && t.name.eq_ignore_ascii_case(fear_name))
+                {
+                    let source_pos = source_token.position;
+                    let source_posture = source_token.posture;
+                    if crate::map::visibility::has_line_of_sight(
+                        grid,
+                        current_position,
+                        source_pos,
+                        source_posture,
+                    ) && next_pos.horizontal_distance_ft(&source_pos)
+                        < current_position.horizontal_distance_ft(&source_pos) - 1e-4
+                    {
+                        is_halted = true;
+                        halt_reason = Some(
+                            "Amedrontado: não pode se aproximar da fonte do medo.".to_string(),
+                        );
+                        events_log.push(halt_reason.clone().unwrap());
+                        break;
+                    }
+                }
+            }
         }
 
         // 1. Limites do mapa
@@ -164,7 +233,7 @@ pub fn move_token(
         if let TerrainType::Hazard {
             save_dc,
             ref damage_dice,
-            condition,
+            ref condition,
         } = terrain
         {
             events_log.push(format!(
@@ -182,9 +251,9 @@ pub fn move_token(
                     d20.total, dexterity_modifier, total_save, save_dc
                 ));
 
-                if let Some(cond) = condition {
-                    applied_conditions.push(cond);
-                    if cond == Condition::Prone {
+                if let Some(ref cond) = condition {
+                    applied_conditions.push(cond.clone());
+                    if *cond == Condition::Prone {
                         grid.tokens[token_idx].posture = Posture::Prone;
                         halt_reason = Some(format!(
                             "Escorregou e caiu (Prone) no quadro {:?}.",
@@ -230,6 +299,79 @@ pub fn move_token(
     })
 }
 
+/// Validação contínua de movimentação por condições e vida para a cena em tempo real (`api/scene.rs`).
+pub fn validate_continuous_movement_conditions(
+    active_conditions: &[String],
+    current_hp: i32,
+    is_dead: bool,
+    current_pos: (f64, f64),
+    next_pos: (f64, f64),
+    frightened_source: Option<(&str, (f64, f64), bool)>,
+) -> Result<(), String> {
+    if is_dead || current_hp <= 0 {
+        return Err("Criatura caída (0 PV ou morta) não pode se mover.".to_string());
+    }
+
+    for raw in active_conditions {
+        let cond = Condition::from_tag(raw);
+        if cond == Condition::Surprised || cond.is_immobilizing() || cond.is_incapacitating() {
+            return Err(format!(
+                "Movimento bloqueado pela condição '{}'.",
+                raw.trim()
+            ));
+        }
+    }
+
+    let has_frightened = active_conditions
+        .iter()
+        .any(|raw| Condition::from_tag(raw) == Condition::Frightened);
+    if has_frightened {
+        if let Some((_source_name, source_pos, source_in_sight)) = frightened_source {
+            if source_in_sight {
+                let cur_dist = ((current_pos.0 - source_pos.0).powi(2)
+                    + (current_pos.1 - source_pos.1).powi(2))
+                .sqrt();
+                let next_dist = ((next_pos.0 - source_pos.0).powi(2)
+                    + (next_pos.1 - source_pos.1).powi(2))
+                .sqrt();
+                if next_dist < cur_dist - 1e-4 {
+                    return Err(
+                        "Amedrontado: não pode se aproximar voluntariamente da fonte do medo na linha de visão."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Levantar da condição *Caído (Prone)* custa metade do deslocamento máximo do turno (SRD 5.1 p. 91).
+pub fn stand_up_from_prone(
+    remaining_speed_ft: &mut u32,
+    total_speed_ft: u32,
+) -> Result<u32, String> {
+    let cost = total_speed_ft / 2;
+    if *remaining_speed_ft < cost {
+        return Err(format!(
+            "Deslocamento insuficiente para levantar de Caído (precisa {} ft, resta {} ft).",
+            cost, *remaining_speed_ft
+        ));
+    }
+    *remaining_speed_ft -= cost;
+    Ok(cost)
+}
+
+/// Custo de rastejar (*Crawling* - SRD 5.1 p. 91): cada 5 ft custa +5 ft extra (+10 ft em terreno difícil).
+pub fn crawl_cost_ft(distance_ft: u32, is_difficult_terrain: bool) -> u32 {
+    if is_difficult_terrain {
+        distance_ft * 3
+    } else {
+        distance_ft * 2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +389,8 @@ mod tests {
             statblock_id: None,
             posture: Posture::Standing,
             color_hex: "#00FF00".to_string(),
+            active_conditions: Vec::new(),
+            frightened_of: None,
         }
     }
 
@@ -278,6 +422,8 @@ mod tests {
             statblock_id: None,
             posture: Posture::Standing,
             color_hex: "#FF0000".to_string(),
+            active_conditions: Vec::new(),
+            frightened_of: None,
         });
 
         let path = vec![GridPosition::new(1, 0), GridPosition::new(2, 0)];
@@ -310,5 +456,88 @@ mod tests {
 
         assert!(result.is_halted);
         assert_eq!(result.final_position, GridPosition::new(4, 0));
+    }
+
+    #[test]
+    fn test_immobilizing_and_frightened_movement_conditions() {
+        for cond in [Condition::Grappled, Condition::Restrained, Condition::Petrified] {
+            let mut grid = BattleGrid::new(10, 10, "Arena".to_string());
+            let mut hero = hero_at(2, 2, 0);
+            hero.active_conditions.push(cond);
+            grid.tokens.push(hero);
+
+            let res = move_token(&mut grid, "hero", vec![GridPosition::new(3, 2)], 0).unwrap();
+            assert!(res.is_halted);
+            assert_eq!(res.final_position, GridPosition::new(2, 2));
+            assert_eq!(res.remaining_speed_ft, 0.0);
+        }
+
+        // Frightened bloqueia aproximação quando fonte do medo está na LoS, mas permite afastar-se
+        let mut grid = BattleGrid::new(10, 10, "Arena".to_string());
+        let mut hero = hero_at(2, 2, 0);
+        hero.active_conditions.push(Condition::Frightened);
+        hero.frightened_of = Some("Dragão".to_string());
+        grid.tokens.push(hero);
+        grid.tokens.push(Token {
+            id: "dragon".to_string(),
+            name: "Dragão".to_string(),
+            token_type: TokenType::Enemy,
+            position: GridPosition::new(5, 2),
+            hp: 100,
+            max_hp: 100,
+            speed_ft: 40.0,
+            statblock_id: None,
+            posture: Posture::Standing,
+            color_hex: "#FF0000".to_string(),
+            active_conditions: Vec::new(),
+            frightened_of: None,
+        });
+
+        let approach = move_token(&mut grid, "hero", vec![GridPosition::new(3, 2)], 0).unwrap();
+        assert!(approach.is_halted);
+        assert_eq!(approach.final_position, GridPosition::new(2, 2));
+
+        let flee = move_token(&mut grid, "hero", vec![GridPosition::new(1, 2)], 0).unwrap();
+        assert!(!flee.is_halted);
+        assert_eq!(flee.final_position, GridPosition::new(1, 2));
+
+        // Se parede bloquear LoS até a fonte do medo, pode se aproximar
+        grid.obstacles.push(Obstacle {
+            position: GridPosition::new(4, 2),
+            terrain_type: TerrainType::Obstacle,
+            description: "Pilar de Pedra".to_string(),
+        });
+        let blocked_los = move_token(&mut grid, "hero", vec![GridPosition::new(2, 2)], 0).unwrap();
+        assert!(!blocked_los.is_halted);
+        assert_eq!(blocked_los.final_position, GridPosition::new(2, 2));
+
+        // Helper contínuo
+        assert!(validate_continuous_movement_conditions(
+            &["Petrified".to_string()],
+            20,
+            false,
+            (10.0, 10.0),
+            (15.0, 10.0),
+            None,
+        )
+        .is_err());
+        assert!(validate_continuous_movement_conditions(
+            &["Frightened".to_string()],
+            20,
+            false,
+            (10.0, 10.0),
+            (15.0, 10.0),
+            Some(("Dragão", (30.0, 10.0), true)),
+        )
+        .is_err());
+        assert!(validate_continuous_movement_conditions(
+            &["Frightened".to_string()],
+            20,
+            false,
+            (10.0, 10.0),
+            (5.0, 10.0),
+            Some(("Dragão", (30.0, 10.0), true)),
+        )
+        .is_ok());
     }
 }

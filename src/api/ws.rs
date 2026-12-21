@@ -47,11 +47,33 @@ pub async fn handle_socket(socket: WebSocket, room_code: String, state: ServerSt
             .as_ref()
             .map(|m| m.player_slots.clone())
             .unwrap_or_default();
+        let status = camp
+            .manifest
+            .as_ref()
+            .map(|m| m.status.clone())
+            .unwrap_or_else(|| "lobby".to_string());
+        let world_briefing = camp
+            .manifest
+            .as_ref()
+            .and_then(|m| m.world_briefing.clone());
+        let lobby_heroes = camp
+            .manifest
+            .as_ref()
+            .map(|m| m.lobby_heroes.clone())
+            .unwrap_or_default();
+        let player_entities = camp
+            .get_entity_store()
+            .and_then(|s| s.list_player_entities())
+            .unwrap_or_default();
         let init_msg = json!({
             "type": "INITIAL_SYNC",
             "campaign_id": camp.campaign_id,
             "room_code": camp.room_code,
+            "status": status,
+            "world_briefing": world_briefing,
+            "lobby_heroes": lobby_heroes,
             "player_slots": player_slots,
+            "player_entities": player_entities,
             "active_scene": camp.active_scene,
         });
         let _ = sender.send(Message::Text(init_msg.to_string().into())).await;
@@ -71,9 +93,15 @@ pub async fn handle_socket(socket: WebSocket, room_code: String, state: ServerSt
     let mut recv_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
             if let Message::Text(text) = msg {
-                let channels = channels_clone.read().await;
-                if let Some(tx) = channels.get(&room_code_clone) {
-                    let _ = tx.send(text.to_string());
+                // Whitelist estrita: apenas PING é aceito do cliente; eventos de estado
+                // (TURN_PROCESSED, SCENE_MOVED, CHAT_MESSAGE) trafegam apenas via HTTP autenticado.
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if val.get("type").and_then(|t| t.as_str()) == Some("PING") {
+                        let channels = channels_clone.read().await;
+                        if let Some(tx) = channels.get(&room_code_clone) {
+                            let _ = tx.send(r#"{"type":"PONG"}"#.to_string());
+                        }
+                    }
                 }
             }
         }

@@ -4,10 +4,13 @@ use std::env;
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
+use rpg_engine::api::campaign::create_demo_campaign_state;
 use rpg_engine::api::{app_router, ServerState};
 use rpg_engine::auth::UserStore;
-use rpg_engine::llm::{EnvironmentAgent, NarrativeOrchestrator, SkeletonAgent};
-use rpg_engine::state::CampaignState;
+use rpg_engine::llm::{
+    deepseek_client_from_env, DeepSeekClient, EnvironmentAgent, GeminiClient,
+    NarrativeOrchestrator, SkeletonAgent,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,13 +20,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("   RPG D&D 5E ENGINE — SERVIDOR MULTIPLAYER (AXUM + WS)    ");
     println!("============================================================");
 
-    let gemini_key = env::var("GEMINI_API_KEY").unwrap_or_else(|_| "dummy_key".to_string());
-    let deepseek_key = env::var("DEEPSEEK_API_KEY").unwrap_or_else(|_| "dummy_key".to_string());
+    let gemini_key = env::var("GEMINI_API_KEY").unwrap_or_default();
+    let deepseek_key = env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+    let deepseek_base_url = env::var("DEEPSEEK_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
 
-    let skeleton_agent = Arc::new(SkeletonAgent::new(gemini_key.clone()));
-    let environment_agent = Arc::new(EnvironmentAgent::new(gemini_key.clone()));
-    let orchestrator = Arc::new(NarrativeOrchestrator::new(gemini_key, deepseek_key));
+    let skeleton_agent = Arc::new(SkeletonAgent::with_clients(
+        GeminiClient::new(gemini_key.clone()),
+        Some(deepseek_client_from_env(Some(deepseek_key.clone()))),
+    ));
+    let environment_agent = Arc::new(EnvironmentAgent::with_clients(
+        GeminiClient::new(gemini_key.clone()),
+        Some(deepseek_client_from_env(Some(deepseek_key.clone()))),
+    ));
+    let orchestrator = Arc::new(NarrativeOrchestrator::with_clients(
+        GeminiClient::new(gemini_key),
+        DeepSeekClient::new(deepseek_key, deepseek_base_url),
+    ));
     let user_store = Arc::new(UserStore::new("data/users"));
+    let db_url = env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://data/rpg.db?mode=rwc".to_string());
+    let db_pool = rpg_engine::db::init_sqlite_pool(&db_url).await?;
 
     let server_state = ServerState {
         rooms: Arc::new(RwLock::new(HashMap::new())),
@@ -34,16 +52,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         environment_agent,
         orchestrator,
         user_store,
+        db: Some(db_pool),
     };
 
-    // Cria sala padrão de demonstração para testes diretos
+    // Cria salas de demonstração auto-inicializadas para testes e cenários frontend
     {
-        let default_camp = CampaignState::with_id_and_room("default_campaign", "0000");
-        let arc_camp = Arc::new(RwLock::new(default_camp));
-        server_state.rooms.write().await.insert("0000".to_string(), arc_camp.clone());
-        server_state.campaigns.write().await.insert("default_campaign".to_string(), arc_camp);
-        let (tx, _) = broadcast::channel(100);
-        server_state.channels.write().await.insert("0000".to_string(), tx);
+        // 1. default_campaign (sala "0000")
+        let default_camp = create_demo_campaign_state("default_campaign", "0000");
+        let arc_default = Arc::new(RwLock::new(default_camp));
+        server_state.campaigns.write().await.insert("default_campaign".to_string(), arc_default.clone());
+        server_state.rooms.write().await.insert("0000".to_string(), arc_default.clone());
+
+        // 2. campaign_alpha (sala "0000" e alias "CAMP")
+        let alpha_camp = create_demo_campaign_state("campaign_alpha", "0000");
+        let arc_alpha = Arc::new(RwLock::new(alpha_camp));
+        server_state.campaigns.write().await.insert("campaign_alpha".to_string(), arc_alpha.clone());
+        server_state.rooms.write().await.insert("CAMP".to_string(), arc_alpha.clone());
+
+        // Canais de broadcast WebSocket para as salas demo
+        let (tx_0000, _) = broadcast::channel(100);
+        server_state.channels.write().await.insert("0000".to_string(), tx_0000);
+        let (tx_camp, _) = broadcast::channel(100);
+        server_state.channels.write().await.insert("CAMP".to_string(), tx_camp);
     }
 
     println!(">>> [STARTUP] Servidor pronto em estado inicial limpo (sem restauração automática de campanhas passadas).");
@@ -51,7 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Constrói a aplicação modularizada via rpg_engine::api
     let app = app_router(server_state);
 
-    let addr = "0.0.0.0:3001";
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3001".to_string());
+    let addr = format!("0.0.0.0:{}", port);
     println!("Servidor HTTP e WebSocket ouvindo em http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -79,6 +110,7 @@ mod server_concurrency_and_permission_tests {
             environment_agent: Arc::new(EnvironmentAgent::new("dummy".to_string())),
             orchestrator: Arc::new(NarrativeOrchestrator::new("dummy".to_string(), "dummy".to_string())),
             user_store: Arc::new(UserStore::new("data/users")),
+            db: None,
         };
 
         let lock1 = get_turn_lock(&server_state, "camp_1").await;
@@ -122,6 +154,16 @@ mod server_concurrency_and_permission_tests {
             status: "active".to_string(),
             custom_monsters: vec![],
             world_prologue: None,
+            title: None,
+            origin: None,
+            style: None,
+            mode: None,
+            world_briefing: None,
+            lobby_heroes: vec![],
+            epilogue: None,
+            owner_user_id: None,
+            member_user_ids: vec![],
+            starting_level: 1,
         };
 
         let res = validate_actor_turn_permission(
@@ -165,6 +207,16 @@ mod server_concurrency_and_permission_tests {
             status: "active".to_string(),
             custom_monsters: vec![],
             world_prologue: None,
+            title: None,
+            origin: None,
+            style: None,
+            mode: None,
+            world_briefing: None,
+            lobby_heroes: vec![],
+            epilogue: None,
+            owner_user_id: None,
+            member_user_ids: vec![],
+            starting_level: 1,
         };
 
         // 1. Guest comandando seu próprio personagem -> Permitido

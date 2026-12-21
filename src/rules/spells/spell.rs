@@ -91,6 +91,13 @@ pub enum SpellEffect {
     },
     /// Efeito Utilitário / Condição (Narrativo)
     Utility { description: String },
+    /// Emite luz no mapa (abre névoa de guerra e revela áreas escuras)
+    EmitLight {
+        bright_ft: u32,
+        dim_ft: u32,
+        sources: u8,
+        movable: bool,
+    },
     /// Modifica o terreno do campo de batalha (Grid Hexagonal) criando um Perigo de Terreno
     AreaHazard {
         radius_feet: u32,

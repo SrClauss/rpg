@@ -175,6 +175,10 @@ pub struct Token {
     pub posture: Posture,
     #[serde(default = "default_color_hex")]
     pub color_hex: String,
+    #[serde(default)]
+    pub active_conditions: Vec<crate::rules::conditions::Condition>,
+    #[serde(default)]
+    pub frightened_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +307,30 @@ impl BattleGrid {
                     TokenType::Neutral
                 };
 
+                let mut parsed_conditions = Vec::new();
+                let mut posture = Posture::Standing;
+                let mut frightened_of = None;
+                for raw in &p.active_conditions {
+                    if let Some(src) = raw
+                        .strip_prefix("FrightenedOf:")
+                        .or_else(|| raw.strip_prefix("frightened_of:"))
+                    {
+                        frightened_of = Some(src.trim().to_string());
+                        let c = crate::rules::conditions::Condition::Frightened;
+                        if !parsed_conditions.contains(&c) {
+                            parsed_conditions.push(c);
+                        }
+                        continue;
+                    }
+                    let cond = crate::rules::conditions::Condition::from_tag(raw);
+                    if cond == crate::rules::conditions::Condition::Prone {
+                        posture = Posture::Prone;
+                    }
+                    if !parsed_conditions.contains(&cond) {
+                        parsed_conditions.push(cond);
+                    }
+                }
+
                 self.tokens.push(Token {
                     id: p.id.clone(),
                     name: p.name.clone(),
@@ -310,10 +338,12 @@ impl BattleGrid {
                     position: GridPosition::new(gx, gy),
                     hp: p.current_hp,
                     max_hp: p.max_hp,
-                    speed_ft: 30.0,
+                    speed_ft: p.actions_budget.movement_remaining_ft as f32,
                     statblock_id: None,
-                    posture: Posture::Standing,
+                    posture,
                     color_hex: if p.is_player { "#eab308".to_string() } else { "#ef4444".to_string() },
+                    active_conditions: parsed_conditions,
+                    frightened_of,
                 });
             }
         }
