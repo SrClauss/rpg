@@ -11,8 +11,8 @@ fn test_openapi_spec_generation() {
     // Verifica que caminhos essenciais estão presentes
     assert!(paths.paths.contains_key("/api/health"), "Falta /api/health");
     assert!(paths.paths.contains_key("/api/campaign/create"), "Falta /api/campaign/create");
-    assert!(paths.paths.contains_key("/api/campaign/{id}/action/turn"), "Falta rota action/turn");
-    assert!(paths.paths.contains_key("/api/campaign/{id}/scene/start"), "Falta rota scene/start");
+    assert!(paths.paths.contains_key("/api/campaigns/{id}/action/turn"), "Falta rota action/turn");
+    assert!(paths.paths.contains_key("/api/campaigns/{id}/scene/start"), "Falta rota scene/start");
     assert!(paths.paths.contains_key("/api/auth/register"), "Falta /api/auth/register");
     assert!(paths.paths.contains_key("/api/auth/login"), "Falta /api/auth/login");
     assert!(paths.paths.contains_key("/api/admin/metrics"), "Falta /api/admin/metrics");

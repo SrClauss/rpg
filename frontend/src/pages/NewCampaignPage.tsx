@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { LiveProgressBar } from '../components/LiveProgressBar';
 import {
   User,
   Users,
@@ -114,6 +115,7 @@ export const NewCampaignPage: React.FC = () => {
   const [mode, setMode] = useState<CampaignMode>(
     searchParams.get('mode') === 'group' ? 'group' : 'solo'
   );
+  const [targetActs, setTargetActs] = useState<number>(3);
   const [title, setTitle] = useState('');
   const [literaryStyle, setLiteraryStyle] = useState('');
   const [campaignGenre, setCampaignGenre] = useState('Fantasia Épica');
@@ -253,6 +255,7 @@ export const NewCampaignPage: React.FC = () => {
   };
 
   const [submitting, setSubmitting] = useState(false);
+  const [progressJobId, setProgressJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadReadyMade = useCallback(async () => {
@@ -336,9 +339,23 @@ export const NewCampaignPage: React.FC = () => {
     return jt('hubStyleBalanced');
   };
 
+  const effectiveTargetActs =
+    origin === 'skeleton'
+      ? Math.max(3, Math.min(50, acts.filter((a) => a.title.trim() || a.synopsis.trim()).length || 3))
+      : Math.max(3, Math.min(50, targetActs));
+  const campaignTokenCost = 15 + (effectiveTargetActs - 3) * 5;
+  const hasEnoughTokens = !user || totalBalance >= campaignTokenCost;
+
   const handleLaunch = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    if (!hasEnoughTokens) {
+      setError(
+        `Saldo insuficiente: uma campanha de ${effectiveTargetActs} atos custa ${campaignTokenCost} Mission Tokens (você possui ${totalBalance}).`
+      );
+      return;
+    }
 
     if (origin === 'ready_made' && !selectedReadyMade) {
       setError(jt('wizardSelectReadyMadeError'));
@@ -424,6 +441,7 @@ export const NewCampaignPage: React.FC = () => {
         style,
         mode,
         starting_level: startingLevel,
+        target_acts: effectiveTargetActs,
         locale: narrativeLocale,
         host_player_name: hostHeroName.trim() || user?.name || 'Aventureiro',
         host_class: hostClass,
@@ -510,6 +528,13 @@ export const NewCampaignPage: React.FC = () => {
             })),
         };
       }
+
+      const jobId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `job_${Date.now()}`;
+      setProgressJobId(jobId);
+      payload.progress_job_id = jobId;
 
       const res = await fetch(`${API_BASE}/api/campaigns`, {
         method: 'POST',
@@ -1781,18 +1806,117 @@ export const NewCampaignPage: React.FC = () => {
               {jt('wizardStep3')}
             </h2>
             <span className="text-xs font-mono text-amber-200">
-              {totalBalance} {jt('tokensUnit')}
+              Saldo: {totalBalance} {jt('tokensUnit')}
             </span>
           </div>
+
+          {/* Tamanho da Campanha (Atos) & Custo em Mission Tokens */}
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-white">
+                  Tamanho da Campanha ({effectiveTargetActs} atos)
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  1 unidade base (3 atos = 15 tokens) · +5 tokens por ato extra (máx. 50 atos)
+                </div>
+              </div>
+              <div className="px-3 py-1 rounded-lg bg-amber-950/60 border border-amber-600/50 text-amber-200 font-mono text-xs font-bold">
+                {campaignTokenCost} {jt('tokensUnit')}
+              </div>
+            </div>
+
+            {origin !== 'skeleton' ? (
+              <>
+                <div className="flex flex-wrap gap-1.5">
+                  {[3, 5, 10, 20, 50].map((preset) => {
+                    const cost = 15 + (preset - 3) * 5;
+                    const active = targetActs === preset;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setTargetActs(preset)}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition cursor-pointer ${
+                          active
+                            ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                            : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        {preset} atos · {cost} tk
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <input
+                    type="range"
+                    min={3}
+                    max={50}
+                    step={1}
+                    value={targetActs}
+                    onChange={(e) => setTargetActs(Number(e.target.value))}
+                    className="flex-1 accent-amber-400 cursor-pointer"
+                    aria-label="Quantidade de atos da campanha"
+                  />
+                  <input
+                    type="number"
+                    min={3}
+                    max={50}
+                    value={targetActs}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (!Number.isNaN(val)) {
+                        setTargetActs(Math.max(3, Math.min(50, Math.round(val))));
+                      }
+                    }}
+                    className="w-16 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-center font-mono text-xs text-white focus:outline-none focus:border-amber-400"
+                    aria-label="Número de atos"
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="text-[11px] text-slate-400">
+                No modo Esqueleto Manual, o tamanho acompanha os atos definidos acima (mínimo cobrado: 3 atos / 15 tokens; limite: 50 atos).
+              </div>
+            )}
+
+            {!hasEnoughTokens && (
+              <div className="p-2.5 rounded-lg bg-rose-950/60 border border-rose-700/60 text-rose-200 text-[11px] flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>
+                  Saldo insuficiente para {effectiveTargetActs} atos: necessário {campaignTokenCost}{' '}
+                  tokens, disponível {totalBalance}. Reduza os atos ou adquira mais tokens.
+                </span>
+              </div>
+            )}
+          </div>
+
           <p className="text-xs text-slate-300">{jt('wizardCostNotice')}</p>
+
+          <LiveProgressBar
+            jobId={progressJobId}
+            active={submitting}
+            defaultStages={[
+              { pct: 18, label: `Gemini Helium arquitetando ${effectiveTargetActs} atos da campanha...` },
+              { pct: 48, label: 'DeepSeek revisando ritmo, coerência e regras...' },
+              { pct: 76, label: 'Helium refinando o esqueleto final...' },
+              { pct: 92, label: 'Salvando campanha e preparando o Lobby...' },
+            ]}
+          />
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || !hasEnoughTokens}
             className="w-full py-3 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
           >
             <Sparkles className="w-4 h-4" />
-            <span>{submitting ? jt('wizardLaunching') : jt('wizardLaunchBtn')}</span>
+            <span>
+              {submitting
+                ? jt('wizardLaunching')
+                : `${jt('wizardLaunchBtn')} (${campaignTokenCost} ${jt('tokensUnit')})`}
+            </span>
             {!submitting && <ArrowRight className="w-4 h-4" />}
           </button>
         </section>

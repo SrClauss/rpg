@@ -137,6 +137,17 @@ export interface AdminAuditEntry {
   details: unknown;
 }
 
+export interface AdminInvite {
+  code: string;
+  created_by: string;
+  note?: string | null;
+  max_uses: number;
+  uses: number;
+  used_by_emails: string[];
+  active: boolean;
+  created_at: string;
+}
+
 export async function adminFetch<T>(
   path: string,
   token: string | null,

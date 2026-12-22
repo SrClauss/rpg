@@ -3,9 +3,24 @@ use rpg_engine::narrative::entity_store::{EntityStore, EntityType, TargetSpecifi
 use rpg_engine::narrative::living_scene::{LivingScene, SceneObjective, SceneResolutionReason, TurnParticipant, ActionsBudget};
 use rpg_engine::narrative::skeleton::NarrativeSkeleton;
 
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct CampaignDirGuard(String);
+impl Drop for CampaignDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(std::path::PathBuf::from("data/campaigns").join(&self.0));
+    }
+}
+
 #[tokio::test]
 async fn test_full_campaign_living_scene_flow() {
     let test_dir = std::env::temp_dir().join(format!("rpg_test_{}", uuid::Uuid::new_v4()));
+    let _temp_guard = TempDirGuard(test_dir.clone());
     let campaign_id = "test_camp_123";
     let campaign_path = test_dir.join("data").join("campaigns").join(campaign_id);
     std::fs::create_dir_all(&campaign_path).unwrap();
@@ -107,8 +122,11 @@ async fn test_full_campaign_living_scene_flow() {
             armor_class: 16,
             is_dead: false,
             actions_budget: ActionsBudget::default(),
-            position: Some((10, 10)),
+            position: Some((10.0, 10.0)),
             token_role: Some("Paladin".to_string()),
+            token_image: None,
+            sprite_coords: None,
+            active_conditions: Vec::new(),
         },
         TurnParticipant {
             id: "joao".to_string(),
@@ -123,8 +141,11 @@ async fn test_full_campaign_living_scene_flow() {
             armor_class: 11,
             is_dead: false,
             actions_budget: ActionsBudget::default(),
-            position: Some((18, 20)),
+            position: Some((18.0, 20.0)),
             token_role: Some("Aliado".to_string()),
+            token_image: None,
+            sprite_coords: None,
+            active_conditions: Vec::new(),
         },
     ];
 
@@ -179,7 +200,9 @@ fn test_tactical_combat_damage_enemy_turns_and_victory() {
     use serde_json::json;
 
     let test_dir = std::env::temp_dir().join(format!("rpg_tactical_test_{}", uuid::Uuid::new_v4()));
+    let _temp_guard = TempDirGuard(test_dir.clone());
     let campaign_id = "test_tactical_camp";
+    let _camp_guard = CampaignDirGuard(campaign_id.to_string());
     let campaign_path = test_dir.join("data").join("campaigns").join(campaign_id);
     std::fs::create_dir_all(&campaign_path).unwrap();
 
@@ -214,8 +237,11 @@ fn test_tactical_combat_damage_enemy_turns_and_victory() {
             armor_class: 12,
             is_dead: false,
             actions_budget: ActionsBudget::default(),
-            position: Some((10, 10)),
+            position: Some((10.0, 10.0)),
             token_role: Some("Fighter".to_string()),
+            token_image: None,
+            sprite_coords: None,
+            active_conditions: Vec::new(),
         },
         TurnParticipant {
             id: "goblin_1".to_string(),
@@ -230,8 +256,11 @@ fn test_tactical_combat_damage_enemy_turns_and_victory() {
             armor_class: 5, // Garante acerto exceto falha crítica
             is_dead: false,
             actions_budget: ActionsBudget::default(),
-            position: Some((30, 10)),
+            position: Some((30.0, 10.0)),
             token_role: Some("Inimigo".to_string()),
+            token_image: None,
+            sprite_coords: None,
+            active_conditions: Vec::new(),
         },
     ];
 
@@ -292,3 +321,208 @@ fn test_tactical_combat_damage_enemy_turns_and_victory() {
         Some(SceneResolutionReason::ObjectivesCompleted)
     );
 }
+
+#[test]
+fn test_create_demo_campaign_state_populated_scene() {
+    use rpg_engine::api::campaign::create_demo_campaign_state;
+
+    for (camp_id, room_code) in [("default_campaign", "0000"), ("campaign_alpha", "0000")] {
+        let camp = create_demo_campaign_state(camp_id, room_code);
+        assert_eq!(camp.campaign_id, camp_id);
+        assert_eq!(camp.room_code, room_code);
+
+        // Manifest verifications
+        assert!(camp.manifest.is_some(), "Demo campaign must have manifest");
+        let manifest = camp.manifest.as_ref().unwrap();
+        assert_eq!(manifest.player_slots.len(), 2);
+        assert_eq!(manifest.player_slots[0].player_id, "hero_valeros");
+        assert_eq!(manifest.player_slots[1].player_id, "hero_lyra");
+
+        // LivingScene verifications
+        assert!(camp.active_scene.is_some(), "Demo campaign must have active_scene populated");
+        let scene = camp.active_scene.as_ref().unwrap();
+        assert!(scene.is_active);
+        assert!(scene.in_combat);
+        assert_eq!(scene.participants.len(), 5, "Expected Valeros, Lyra, and 3 Goblins");
+
+        // Verify Valeros & Lyra float coordinates
+        let valeros = scene.participants.iter().find(|p| p.id == "hero_valeros").expect("Valeros missing");
+        assert_eq!(valeros.position, Some((15.0, 20.0)));
+        assert_eq!(valeros.armor_class, 18);
+        assert_eq!(valeros.current_hp, 28);
+        assert!(valeros.is_player);
+
+        let lyra = scene.participants.iter().find(|p| p.id == "hero_lyra").expect("Lyra missing");
+        assert_eq!(lyra.position, Some((10.0, 25.0)));
+        assert_eq!(lyra.armor_class, 14);
+        assert_eq!(lyra.current_hp, 22);
+
+        // Verify Goblins
+        let goblins: Vec<_> = scene.participants.iter().filter(|p| p.is_hostile).collect();
+        assert_eq!(goblins.len(), 3);
+        assert!(scene.has_live_hostiles());
+    }
+}
+
+#[tokio::test]
+async fn test_get_or_load_campaign_auto_bootstraps_both_demos() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+    use rpg_engine::api::campaign::{get_or_load_campaign, get_or_load_campaign_by_room};
+    use rpg_engine::api::ServerState;
+    use rpg_engine::auth::UserStore;
+    use rpg_engine::llm::{EnvironmentAgent, NarrativeOrchestrator, SkeletonAgent};
+
+    let users_dir = std::env::temp_dir().join(format!("rpg_demo_users_{}", uuid::Uuid::new_v4()));
+    let _users_guard = TempDirGuard(users_dir.clone());
+    let state = ServerState {
+        rooms: Arc::new(RwLock::new(HashMap::new())),
+        campaigns: Arc::new(RwLock::new(HashMap::new())),
+        channels: Arc::new(RwLock::new(HashMap::new())),
+        turn_locks: Arc::new(RwLock::new(HashMap::new())),
+        skeleton_agent: Arc::new(SkeletonAgent::with_clients(
+            rpg_engine::llm::GeminiClient::new(String::new()),
+            None,
+        )),
+        environment_agent: Arc::new(EnvironmentAgent::with_clients(
+            rpg_engine::llm::GeminiClient::new(String::new()),
+            None,
+        )),
+        orchestrator: Arc::new(NarrativeOrchestrator::with_clients(
+            rpg_engine::llm::GeminiClient::new(String::new()),
+            rpg_engine::llm::DeepSeekClient::new(String::new(), None),
+        )),
+        user_store: Arc::new(UserStore::new(&users_dir.to_string_lossy())),
+        db: None,
+    };
+
+    // 1. Loading 'default_campaign' with empty memory/disk auto-bootstraps
+    let default_res = get_or_load_campaign(&state, "default_campaign").await;
+    assert!(default_res.is_some(), "default_campaign must auto-bootstrap");
+    let default_camp = default_res.unwrap();
+    {
+        let camp = default_camp.read().await;
+        assert!(camp.active_scene.is_some(), "default_campaign must have active scene");
+        assert_eq!(camp.room_code, "0000");
+    }
+
+    // 2. Loading 'campaign_alpha' with empty memory/disk auto-bootstraps
+    let alpha_res = get_or_load_campaign(&state, "campaign_alpha").await;
+    assert!(alpha_res.is_some(), "campaign_alpha must auto-bootstrap");
+    let alpha_camp = alpha_res.unwrap();
+    {
+        let camp = alpha_camp.read().await;
+        assert!(camp.active_scene.is_some(), "campaign_alpha must have active scene");
+    }
+
+    // 3. Room routing for '0000' and 'CAMP' resolves cleanly
+    let room_0000 = get_or_load_campaign_by_room(&state, "0000").await;
+    assert!(room_0000.is_some(), "Room 0000 must resolve");
+
+    let room_camp = get_or_load_campaign_by_room(&state, "CAMP").await;
+    assert!(room_camp.is_some(), "Room CAMP must resolve");
+
+    // 4. Memory cache retains both instances
+    assert!(state.campaigns.read().await.contains_key("default_campaign"));
+    assert!(state.campaigns.read().await.contains_key("campaign_alpha"));
+    assert!(state.channels.read().await.contains_key("0000"));
+    assert!(state.channels.read().await.contains_key("CAMP"));
+}
+
+#[test]
+fn test_resolver_nearest_enemy_partial_cmp_float_positions() {
+    use serde_json::json;
+    use rpg_engine::rules::resolver::RulesResolver;
+    use rpg_engine::state::CampaignState;
+
+    let _camp_guard = CampaignDirGuard("test_camp".to_string());
+    let mut scene = LivingScene::new(
+        "test_camp",
+        "Cena de Teste",
+        "Floresta",
+        1,
+        vec![],
+        vec![
+            TurnParticipant {
+                id: "attacker_hero".to_string(),
+                name: "Valeros".to_string(),
+                is_player: true,
+                is_hostile: false,
+                initiative: 20,
+                initiative_roll: 18,
+                initiative_modifier: 2,
+                current_hp: 28,
+                max_hp: 28,
+                armor_class: 18,
+                is_dead: false,
+                actions_budget: ActionsBudget::default(),
+                position: Some((10.0, 20.0)),
+                token_role: Some("Paladin".to_string()),
+                token_image: None,
+                sprite_coords: None,
+                active_conditions: Vec::new(),
+            },
+            TurnParticipant {
+                id: "enemy_far".to_string(),
+                name: "Goblin Longe".to_string(),
+                is_player: false,
+                is_hostile: true,
+                initiative: 10,
+                initiative_roll: 8,
+                initiative_modifier: 2,
+                current_hp: 10,
+                max_hp: 10,
+                armor_class: 12,
+                is_dead: false,
+                actions_budget: ActionsBudget::default(),
+                // Distância: sqrt((15.5 - 10)^2 + 0^2) = 5.5 ft
+                position: Some((15.5, 20.0)),
+                token_role: Some("Inimigo".to_string()),
+                token_image: None,
+                sprite_coords: None,
+                active_conditions: Vec::new(),
+            },
+            TurnParticipant {
+                id: "enemy_close".to_string(),
+                name: "Goblin Perto".to_string(),
+                is_player: false,
+                is_hostile: true,
+                initiative: 10,
+                initiative_roll: 8,
+                initiative_modifier: 2,
+                current_hp: 10,
+                max_hp: 10,
+                armor_class: 12,
+                is_dead: false,
+                actions_budget: ActionsBudget::default(),
+                // Distância: sqrt((14.8 - 10)^2 + 0^2) = 4.8 ft
+                position: Some((14.8, 20.0)),
+                token_role: Some("Inimigo".to_string()),
+                token_image: None,
+                sprite_coords: None,
+                active_conditions: Vec::new(),
+            },
+        ],
+    );
+
+    let mut dummy_state = CampaignState::with_id_and_room("test_camp", "0000");
+    let atk_payload = json!({
+        "action": "attack",
+        "actor": "Valeros",
+        "actor_id": "attacker_hero",
+        "target": "inimigo" // Escolha automática do mais próximo
+    });
+
+    let res = RulesResolver::resolve_with_scene(
+        &atk_payload,
+        &mut dummy_state,
+        Some(&mut scene),
+        None,
+    );
+
+    // Deve ter mirado no Goblin Perto (4.8ft < 5.5ft) via partial_cmp
+    assert_eq!(res["target"], "Goblin Perto");
+    assert_eq!(res["target_id"], "enemy_close");
+}
+

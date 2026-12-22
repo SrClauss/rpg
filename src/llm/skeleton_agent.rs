@@ -57,6 +57,25 @@ impl SkeletonAgent {
     }
 
     /// Gera o Esqueleto Oculto proceduralmente com instrução explícita de idioma (`locale`).
+    pub async fn generate_skeleton_with_acts(
+        &self,
+        premise: &str,
+        literary_style: &str,
+        ai_creative_freedom: &str,
+        story_focus: &str,
+        target_acts: u32,
+    ) -> Result<NarrativeSkeleton, Box<dyn Error>> {
+        self.generate_skeleton_full(
+            premise,
+            literary_style,
+            ai_creative_freedom,
+            story_focus,
+            None,
+            target_acts,
+        )
+        .await
+    }
+
     pub async fn generate_skeleton_with_locale(
         &self,
         premise: &str,
@@ -65,6 +84,27 @@ impl SkeletonAgent {
         story_focus: &str,
         locale: Option<&str>,
     ) -> Result<NarrativeSkeleton, Box<dyn Error>> {
+        self.generate_skeleton_full(
+            premise,
+            literary_style,
+            ai_creative_freedom,
+            story_focus,
+            locale,
+            3,
+        )
+        .await
+    }
+
+    async fn generate_skeleton_full(
+        &self,
+        premise: &str,
+        literary_style: &str,
+        ai_creative_freedom: &str,
+        story_focus: &str,
+        locale: Option<&str>,
+        target_acts: u32,
+    ) -> Result<NarrativeSkeleton, Box<dyn Error>> {
+        let clamped_acts = target_acts.clamp(3, 50);
         let lang_instruction = crate::llm::locale_instruction(locale);
         let typed_focus = StoryFocus::from_str(story_focus).unwrap_or(StoryFocus::D20);
         let freedom_directive = match ai_creative_freedom {
@@ -79,10 +119,16 @@ impl SkeletonAgent {
             StoryFocus::D20 => "FOCO DA CAMPANHA: D20 DO DESTINO (Equilibrado / Sorte dos Dados). Para cada arco ou ato, role mentalmente 1d20: valores de 1 a 10 favorecem roleplay e investigação sutil; valores de 11 a 20 favorecem batalhas táticas e emboscadas viscerais.",
         };
 
+        let acts_directive = format!(
+            "TAMANHO OBRIGATÓRIO DA CAMPANHA: Gere EXATAMENTE {} atos em `expected_acts` (act_number de 1 até {}), agrupados em arcos narrativos progressivos (3 a 5 atos por arco) com clímax crescente até o ato final.",
+            clamped_acts, clamped_acts
+        );
+
         let system_instruction = format!(
             "{}\n\
-Você é o Arquiteto Mestre de Campanhas de RPG D&D 5e (Gemini Flash-Lite). \
+Você é o Arquiteto Mestre de Campanhas de RPG D&D 5e. \
 Sua função é gerar o ESQUELETO NARRATIVO OCULTO que guiará a campanha no servidor, totalmente oculto dos jogadores. \
+{}\n\
 ORGANIZAÇÃO EM ARCOS NARRATIVOS E BOSSES: \
 A história DEVE ser dividida em ARCOS NARRATIVOS bem definidos (ex: Arco I, Arco II, Arco III...). Cada arco deve possuir seus atos e eventualmente um Chefe ou Mini-Boss temático para coroar o clímax daquele arco! \
 {}\n\
@@ -139,7 +185,7 @@ Você DEVE responder APENAS com um JSON puro (sem markdown, sem explicações), 
       \"legendary_actions\": [\"Passo Rápido (1)\"]
     }}
   ]
-}}", lang_instruction, focus_directive, freedom_directive, story_focus);
+}}", lang_instruction, acts_directive, focus_directive, freedom_directive, story_focus);
 
         let prompt = format!(
             "PREMISSA DA HISTÓRIA (BACKSTORY JÁ OCORRIDA — PROIBIDO REPETIR COMO ATO 1 OU ATO 2):\n{}\n\n\
@@ -149,8 +195,8 @@ REGRAS DE PROGRESSÃO (OBRIGATÓRIAS):\n\
 1. Todos os eventos narrados na premissa acima JÁ ACONTECERAM antes da campanha começar. O Ato 1 DEVE começar a partir das CONSEQUÊNCIAS imediatas do final da premissa, nunca reencenar os mesmos fatos.\n\
 2. PROÍBA clichês anglo-saxões reciclados (Oakhaven, Vane, Valerius, Hodor) e bosses abstratos genéricos.\n\
 3. Mantenha eventos autônomos do mundo acontecendo por dinâmica própria.\n\n\
-Divida a campanha em 2 a 4 Arcos dramáticos, com 3 a 5 atos no total e chefes intermediários/finais condizentes com o foco escolhido.",
-            premise, literary_style, story_focus
+Divida a campanha em Arcos dramáticos coerentes totalizando EXATAMENTE {} atos em `expected_acts` (act_number de 1 até {}), com chefes intermediários/finais condizentes com o foco escolhido.",
+            premise, literary_style, story_focus, clamped_acts, clamped_acts
         );
 
         let mut response = match crate::llm::generate_json_resilient(

@@ -1,0 +1,11 @@
+target/
+frontend/
+data/*
+!data/author_voices.json
+!data/npc_sheet_index.json
+!data/premises
+!data/premises/**
+.git/
+*.log
+.env
+.env.*

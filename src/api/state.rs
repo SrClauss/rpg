@@ -25,10 +25,15 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
         .get("authorization")
         .and_then(|val| val.to_str().ok())
         .and_then(|auth| {
-            if auth.starts_with("Bearer ") {
-                Some(auth[7..].trim().to_string())
+            let trimmed = auth.trim();
+            let token = trimmed
+                .strip_prefix("Bearer ")
+                .or_else(|| trimmed.strip_prefix("bearer "))?
+                .trim();
+            if token.is_empty() {
+                None
             } else {
-                Some(auth.trim().to_string())
+                Some(token.to_string())
             }
         })
 }

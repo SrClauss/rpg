@@ -19,6 +19,16 @@ impl GeminiClient {
         Self::with_model(api_key, model)
     }
 
+    /// Cliente de alta qualidade literária/estrutural (Esqueleto, Prólogo, Virada de Ato e Epílogo).
+    pub fn quality(api_key: String) -> Self {
+        let model = std::env::var("GEMINI_QUALITY_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gemini-helium".to_string());
+        Self::with_model_and_timeout(api_key, model, 90)
+    }
+
     pub fn with_model(api_key: String, model: String) -> Self {
         Self::with_model_and_timeout(api_key, model, 45)
     }

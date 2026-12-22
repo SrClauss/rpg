@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty());
 
     let skeleton_agent = Arc::new(SkeletonAgent::with_clients(
-        GeminiClient::new(gemini_key.clone()),
+        GeminiClient::quality(gemini_key.clone()),
         Some(deepseek_client_from_env(Some(deepseek_key.clone()))),
     ));
     let environment_agent = Arc::new(EnvironmentAgent::with_clients(
@@ -36,12 +36,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(deepseek_client_from_env(Some(deepseek_key.clone()))),
     ));
     let orchestrator = Arc::new(NarrativeOrchestrator::with_clients(
-        GeminiClient::new(gemini_key),
+        GeminiClient::quality(gemini_key),
         DeepSeekClient::new(deepseek_key, deepseek_base_url),
     ));
     let user_store = Arc::new(UserStore::new("data/users"));
+    user_store.hydrate_from_firestore().await;
     let db_url = env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://data/rpg.db?mode=rwc".to_string());
     let db_pool = rpg_engine::db::init_sqlite_pool(&db_url).await?;
+    rpg_engine::api::admin::hydrate_invites_from_firestore(&db_pool).await;
+    rpg_engine::billing::ledger::hydrate_billing_from_firestore(&db_pool).await;
+    rpg_engine::api::character::hydrate_characters_from_firestore().await;
+    rpg_engine::state::hydrate_campaigns_from_firestore().await;
+    rpg_engine::api::global_lobby::hydrate_global_lobby_from_rtdb().await;
 
     let server_state = ServerState {
         rooms: Arc::new(RwLock::new(HashMap::new())),

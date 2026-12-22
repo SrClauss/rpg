@@ -1,26 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ShieldCheck, Lock, Mail, AlertCircle, ArrowRight, Loader2 } from 'lucide-react';
-import { useAuthStore, type AuthUser } from '../../stores/useAuthStore';
-
-const API_BASE =
-  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_URL ||
-  'http://localhost:3001';
-
-const TOKEN_STORAGE_KEY = 'rpg_auth_token';
-
-interface AdminLoginResponse {
-  status?: string;
-  token?: string;
-  user?: AuthUser;
-  message?: string;
-}
+import { useAuthStore } from '../../stores/useAuthStore';
 
 export const AdminLoginPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const currentUser = useAuthStore((s) => s.user);
   const isInitialized = useAuthStore((s) => s.isInitialized);
+  const loginAdmin = useAuthStore((s) => s.loginAdmin);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -42,52 +30,14 @@ export const AdminLoginPage: React.FC = () => {
     setError(null);
     setIsSubmitting(true);
 
-    try {
-      const res = await fetch(`${API_BASE}/api/admin/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: email.trim(), password }),
-      });
-
-      const data: AdminLoginResponse = await res.json().catch(() => ({}));
-
-      if (!res.ok || !data.token || !data.user) {
-        if (res.status === 403) {
-          setError(data.message || 'Acesso restrito a administradores autorizados.');
-        } else if (res.status === 401) {
-          setError(data.message || 'Credenciais administrativas inválidas.');
-        } else {
-          setError(data.message || `Falha na autenticação (HTTP ${res.status}).`);
-        }
-        setIsSubmitting(false);
-        return;
-      }
-
-      if (data.user.role !== 'admin') {
-        setError('Esta conta não possui privilégios de administrador.');
-        setIsSubmitting(false);
-        return;
-      }
-
-      try {
-        window.localStorage?.setItem(TOKEN_STORAGE_KEY, data.token);
-      } catch {
-        // ignore storage restrictions
-      }
-
-      useAuthStore.setState({
-        user: data.user,
-        token: data.token,
-        isInitialized: true,
-        isLoading: false,
-        error: null,
-      });
-
-      navigate('/admin', { replace: true });
-    } catch {
-      setError('Erro de conexão com o servidor administrativo.');
+    const res = await loginAdmin(email, password);
+    if (!res.ok) {
+      setError(res.message || 'Credenciais administrativas inválidas.');
       setIsSubmitting(false);
+      return;
     }
+
+    navigate('/admin', { replace: true });
   };
 
   return (

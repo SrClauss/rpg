@@ -39,6 +39,9 @@ pub fn admin_router() -> Router<ServerState> {
         )
         .route("/api/admin/premises/{id}", delete(admin_delete_premise))
         .route("/api/admin/audit", get(admin_get_audit))
+        .route("/api/admin/invites", get(admin_list_invites))
+        .route("/api/admin/invites", post(admin_create_invites))
+        .route("/api/admin/invites/{code}", delete(admin_delete_invite))
 }
 
 /// Valida identificadores usados em caminhos de arquivo para impedir path traversal.
@@ -81,7 +84,46 @@ pub fn append_admin_audit_to(
 }
 
 fn append_admin_audit(admin: &UserPublic, action: &str, target_id: &str, details: Value) {
-    append_admin_audit_to(ADMIN_AUDIT_PATH, admin, action, target_id, details);
+    append_admin_audit_to(ADMIN_AUDIT_PATH, admin, action, target_id, details.clone());
+    let fb = crate::firebase::FirebaseClient::global();
+    if fb.config.is_firestore_enabled() {
+        let now = chrono::Utc::now();
+        let ts = now.to_rfc3339();
+        let doc_id = format!(
+            "{}_{}",
+            now.timestamp_millis(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let admin_email = admin.email.clone();
+        let action_owned = action.to_string();
+        let target_owned = target_id.to_string();
+        let payload = json!({
+            "timestamp": ts,
+            "admin_id": admin.id,
+            "admin_email": admin_email,
+            "action": action_owned,
+            "target_id": target_owned,
+            "details": details,
+        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = fb
+                    .firestore_log_entry(
+                        "admin_audit_logs",
+                        &doc_id,
+                        &[
+                            ("timestamp", &ts),
+                            ("action", &action_owned),
+                            ("admin_email", &admin_email),
+                            ("target_id", &target_owned),
+                        ],
+                        &[],
+                        &payload,
+                    )
+                    .await;
+            });
+        }
+    }
 }
 
 pub fn read_admin_audit_from(path: &str, limit: usize) -> Vec<Value> {
@@ -1435,6 +1477,288 @@ pub async fn admin_get_audit(
             "entries": entries,
         })),
     )
+}
+
+#[derive(Deserialize)]
+pub struct CreateInviteRequest {
+    pub code: Option<String>,
+    pub note: Option<String>,
+    pub max_uses: Option<i64>,
+    pub count: Option<usize>,
+}
+
+pub async fn admin_list_invites(
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(res) = require_admin(&headers, &state).await {
+        return res;
+    }
+
+    let Some(pool) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "error", "message": "Banco de dados indisponível." })),
+        );
+    };
+
+    let rows: Result<Vec<(String, String, Option<String>, i64, i64, String, i64, String)>, _> =
+        sqlx::query_as(
+            "SELECT code, created_by, note, max_uses, uses, used_by_emails, active, created_at \
+             FROM invite_codes ORDER BY created_at DESC",
+        )
+        .fetch_all(pool)
+        .await;
+
+    match rows {
+        Ok(list) => {
+            let invites: Vec<Value> = list
+                .into_iter()
+                .map(|(code, created_by, note, max_uses, uses, used_by_json, active, created_at)| {
+                    let used_by: Vec<String> =
+                        serde_json::from_str(&used_by_json).unwrap_or_default();
+                    json!({
+                        "code": code,
+                        "created_by": created_by,
+                        "note": note,
+                        "max_uses": max_uses,
+                        "uses": uses,
+                        "used_by_emails": used_by,
+                        "active": active != 0,
+                        "created_at": created_at,
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "ok", "count": invites.len(), "invites": invites })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "message": e.to_string() })),
+        ),
+    }
+}
+
+pub async fn admin_create_invites(
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+    Json(req): Json<CreateInviteRequest>,
+) -> (StatusCode, Json<Value>) {
+    let admin = match require_admin(&headers, &state).await {
+        Ok(a) => a,
+        Err(res) => return res,
+    };
+
+    let Some(pool) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "error", "message": "Banco de dados indisponível." })),
+        );
+    };
+
+    let max_uses = req.max_uses.unwrap_or(1).clamp(1, 1000);
+    let count = if req.code.is_some() {
+        1
+    } else {
+        req.count.unwrap_or(1).clamp(1, 50)
+    };
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut created = Vec::new();
+
+    for _ in 0..count {
+        let code = req
+            .code
+            .as_deref()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let raw = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
+                format!("LOREIA-{}-{}", &raw[..4], &raw[4..8])
+            });
+
+        if !is_safe_id(&code) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "error", "message": "Código de convite inválido." })),
+            );
+        }
+
+        match sqlx::query(
+            "INSERT INTO invite_codes (code, created_by, note, max_uses, uses, used_by_emails, active, created_at) \
+             VALUES (?, ?, ?, ?, 0, '[]', 1, ?)",
+        )
+        .bind(&code)
+        .bind(&admin.email)
+        .bind(req.note.as_deref())
+        .bind(max_uses)
+        .bind(&now)
+        .execute(pool)
+        .await
+        {
+            Ok(_) => {
+                sync_invite_to_firestore(pool, &code).await;
+                append_admin_audit(
+                    &admin,
+                    "ADMIN_CREATE_INVITE",
+                    &code,
+                    json!({ "max_uses": max_uses, "note": req.note }),
+                );
+                created.push(json!({
+                    "code": code,
+                    "max_uses": max_uses,
+                    "note": req.note,
+                    "active": true,
+                    "created_at": now,
+                }));
+            }
+            Err(e) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "status": "error", "message": format!("Erro ao criar convite: {e}") })),
+                );
+            }
+        }
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(json!({ "status": "ok", "created": created })),
+    )
+}
+
+pub async fn admin_delete_invite(
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+    AxumPath(code): AxumPath<String>,
+) -> (StatusCode, Json<Value>) {
+    let admin = match require_admin(&headers, &state).await {
+        Ok(a) => a,
+        Err(res) => return res,
+    };
+
+    let code_norm = code.trim().to_uppercase();
+    if !is_safe_id(&code_norm) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "message": "Código inválido." })),
+        );
+    }
+
+    let Some(pool) = state.db.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "error", "message": "Banco de dados indisponível." })),
+        );
+    };
+
+    match sqlx::query("DELETE FROM invite_codes WHERE code = ?")
+        .bind(&code_norm)
+        .execute(pool)
+        .await
+    {
+        Ok(res) if res.rows_affected() > 0 => {
+            let fb = crate::firebase::FirebaseClient::global();
+            if fb.config.is_firestore_enabled() {
+                if let Err(err) = fb.firestore_delete("invite_codes", &code_norm).await {
+                    eprintln!(">>> [INVITES:FIRESTORE] Falha ao remover convite {code_norm}: {err}");
+                }
+            }
+            append_admin_audit(&admin, "ADMIN_DELETE_INVITE", &code_norm, json!({ "deleted": true }));
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "success", "message": "Código de convite removido." })),
+            )
+        }
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "status": "error", "message": "Código de convite não encontrado." })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "message": e.to_string() })),
+        ),
+    }
+}
+
+/// Espelha um código de convite do SQLite para o Firestore (`invite_codes/{code}`).
+pub async fn sync_invite_to_firestore(pool: &sqlx::SqlitePool, code: &str) {
+    let fb = crate::firebase::FirebaseClient::global();
+    if !fb.config.is_firestore_enabled() {
+        return;
+    }
+    let row: Option<(String, String, Option<String>, i64, i64, String, i64, String)> =
+        sqlx::query_as(
+            "SELECT code, created_by, note, max_uses, uses, used_by_emails, active, created_at \
+             FROM invite_codes WHERE code = ?",
+        )
+        .bind(code)
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None);
+
+    if let Some((code, created_by, note, max_uses, uses, used_by_emails, active, created_at)) = row {
+        let payload = json!({
+            "code": code,
+            "created_by": created_by,
+            "note": note,
+            "max_uses": max_uses,
+            "uses": uses,
+            "used_by_emails": used_by_emails,
+            "active": active,
+            "created_at": created_at,
+        });
+        if let Err(err) = fb.firestore_set_json("invite_codes", &code, &payload).await {
+            eprintln!(">>> [INVITES:FIRESTORE] Falha ao sincronizar convite {code}: {err}");
+        }
+    }
+}
+
+/// Restaura todos os códigos de convite do Firestore para o SQLite local no boot do servidor.
+pub async fn hydrate_invites_from_firestore(pool: &sqlx::SqlitePool) {
+    let fb = crate::firebase::FirebaseClient::global();
+    if !fb.config.is_firestore_enabled() {
+        return;
+    }
+    match fb.firestore_list_json("invite_codes").await {
+        Ok(docs) => {
+            let mut loaded = 0usize;
+            for (_doc_id, val) in docs {
+                let Some(code) = val["code"].as_str() else { continue };
+                let created_by = val["created_by"].as_str().unwrap_or("admin");
+                let note = val["note"].as_str();
+                let max_uses = val["max_uses"].as_i64().unwrap_or(1);
+                let uses = val["uses"].as_i64().unwrap_or(0);
+                let used_by_emails = val["used_by_emails"].as_str().unwrap_or("[]");
+                let active = val["active"].as_i64().unwrap_or(1);
+                let created_at = val["created_at"].as_str().unwrap_or("");
+                if sqlx::query(
+                    "INSERT OR REPLACE INTO invite_codes \
+                     (code, created_by, note, max_uses, uses, used_by_emails, active, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(code)
+                .bind(created_by)
+                .bind(note)
+                .bind(max_uses)
+                .bind(uses)
+                .bind(used_by_emails)
+                .bind(active)
+                .bind(created_at)
+                .execute(pool)
+                .await
+                .is_ok()
+                {
+                    loaded += 1;
+                }
+            }
+            println!(">>> [INVITES:FIRESTORE] {loaded} código(s) de convite restaurado(s) do Firestore.");
+        }
+        Err(err) => {
+            eprintln!(">>> [INVITES:FIRESTORE] Erro ao hidratar convites: {err}");
+        }
+    }
 }
 
 #[cfg(test)]

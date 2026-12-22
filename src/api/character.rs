@@ -613,7 +613,48 @@ async fn save_character_to_dir(base_dir: &Path, char_data: &SavedCharacter) -> A
         .await
         .map_err(|e| ApiError::internal(format!("Erro ao salvar personagem: {}", e)))?;
 
+    let fb = crate::firebase::FirebaseClient::global();
+    if fb.config.is_firestore_enabled() {
+        if let Ok(val) = serde_json::to_value(char_data) {
+            if let Err(err) = fb.firestore_set_json("characters", &char_data.id, &val).await {
+                eprintln!(">>> [CHARACTERS:FIRESTORE] Falha ao sincronizar ficha {}: {err}", char_data.id);
+            }
+        }
+    }
+
     Ok(())
+}
+
+/// Restaura todas as fichas de personagens do Firestore para `data/characters/` no boot.
+pub async fn hydrate_characters_from_firestore() {
+    let fb = crate::firebase::FirebaseClient::global();
+    if !fb.config.is_firestore_enabled() {
+        return;
+    }
+    match fb.firestore_list_json("characters").await {
+        Ok(docs) => {
+            let base_dir = Path::new(CHARACTERS_BASE_DIR);
+            let mut loaded = 0usize;
+            for (_doc_id, val) in docs {
+                if let Ok(ch) = serde_json::from_value::<SavedCharacter>(val) {
+                    if let Ok(dir) = user_characters_dir(base_dir, &ch.user_id) {
+                        let _ = fs::create_dir_all(&dir).await;
+                        if let Ok(path) = character_file_path(base_dir, &ch.user_id, &ch.id) {
+                            if let Ok(bytes) = serde_json::to_vec_pretty(&ch) {
+                                if fs::write(&path, bytes).await.is_ok() {
+                                    loaded += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(">>> [CHARACTERS:FIRESTORE] {loaded} ficha(s) de personagem restaurada(s) do Firestore.");
+        }
+        Err(err) => {
+            eprintln!(">>> [CHARACTERS:FIRESTORE] Erro ao hidratar fichas: {err}");
+        }
+    }
 }
 
 async fn list_characters_in_dir(base_dir: &Path, user_id: &str) -> ApiResult<Vec<SavedCharacter>> {
@@ -658,6 +699,14 @@ async fn delete_character_in_dir(base_dir: &Path, user_id: &str, char_id: &str) 
     fs::remove_file(&path)
         .await
         .map_err(|e| ApiError::internal(format!("Erro ao remover personagem: {}", e)))?;
+
+    let fb = crate::firebase::FirebaseClient::global();
+    if fb.config.is_firestore_enabled() {
+        if let Err(err) = fb.firestore_delete("characters", char_id).await {
+            eprintln!(">>> [CHARACTERS:FIRESTORE] Falha ao remover ficha {char_id}: {err}");
+        }
+    }
+
     Ok(())
 }
 

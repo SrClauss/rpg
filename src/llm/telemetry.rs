@@ -110,10 +110,18 @@ pub fn record_llm_trace(
     }
     use std::io::Write;
     let _ = std::fs::create_dir_all("data");
+    let step_label = identify_trace_step(system_prompt, user_prompt);
+    let now = chrono::Utc::now();
+    let ts = now.to_rfc3339();
+    let prompt_chars = (system_prompt.len() + user_prompt.len()) as i64;
+    let response_chars = response_text.len() as i64;
     let entry = serde_json::json!({
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": ts,
+        "step": step_label,
         "provider": provider,
         "model": model,
+        "prompt_chars": prompt_chars,
+        "response_chars": response_chars,
         "system_prompt": system_prompt,
         "user_prompt": user_prompt,
         "response": response_text,
@@ -129,12 +137,55 @@ pub fn record_llm_trace(
     }
 
     append_llm_trace_markdown(provider, model, system_prompt, user_prompt, response_text);
+
+    // Persiste no Firestore (`llm_traces/{ts_ms}_{short_uuid}`) com campos indexados para filtro/ordenação
+    let fb = crate::firebase::FirebaseClient::global();
+    if fb.config.is_firestore_enabled() {
+        let doc_id = format!(
+            "{}_{}",
+            now.timestamp_millis(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let provider_owned = provider.to_string();
+        let model_owned = model.to_string();
+        let step_owned = step_label.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(err) = fb
+                    .firestore_log_entry(
+                        "llm_traces",
+                        &doc_id,
+                        &[
+                            ("timestamp", &ts),
+                            ("step", &step_owned),
+                            ("provider", &provider_owned),
+                            ("model", &model_owned),
+                        ],
+                        &[
+                            ("prompt_chars", prompt_chars),
+                            ("response_chars", response_chars),
+                        ],
+                        &entry,
+                    )
+                    .await
+                {
+                    eprintln!(">>> [TELEMETRY:FIRESTORE] Falha ao gravar trace {doc_id}: {err}");
+                }
+            });
+        }
+    }
 }
 
 fn identify_trace_step(system_prompt: &str, user_prompt: &str) -> &'static str {
     let s = format!("{} {}", system_prompt, user_prompt).to_lowercase();
     if s.contains("cartógrafo") || s.contains("mapblueprint") {
         "🗺️ Agente 2 — Cartógrafo (Mapa)"
+    } else if s.contains("rascunho original:") && (s.contains("crítica") || s.contains("análise editorial") || s.contains("editor")) {
+        "✨ Polimento Editorial (Helium)"
+    } else if s.contains("editor literário implacável") {
+        "🧐 Crítica Editorial (DeepSeek)"
+    } else if s.contains("epílogo definitivo") {
+        "🏁 Epílogo Final"
     } else if s.contains("cena viva") && s.contains("opening_narration") {
         "🎭 Agente 1 — Cena Viva"
     } else if s.contains("prólogo") || s.contains("romancista") {

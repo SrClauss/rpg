@@ -34,6 +34,33 @@ use crate::state::{
     LobbyHeroSelection, PlayerSlot, WorldBriefing,
 };
 
+fn publish_campaign_progress(job_id: Option<&str>, pct: u8, stage: &str) {
+    let Some(jid) = job_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let fb = crate::firebase::FirebaseClient::global();
+    if !fb.config.is_rtdb_enabled() {
+        return;
+    }
+    let clean_id: String = jid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if clean_id.is_empty() {
+        return;
+    }
+    let payload = json!({
+        "pct": pct.min(100),
+        "stage": stage,
+        "updated_at": chrono::Utc::now().timestamp_millis(),
+    });
+    let path = format!("campaign_jobs/{clean_id}");
+    tokio::spawn(async move {
+        let _ = fb.rtdb_put(&path, &payload).await;
+    });
+}
+
 pub fn campaign_router() -> Router<ServerState> {
     Router::new()
         // Vitrine de Campanhas Prontas & Catálogo
@@ -551,6 +578,48 @@ fn parse_manual_skeleton(val: &Value, fallback_premise: &str, fallback_style: &s
     Ok(skel)
 }
 
+/// Extrai blocos `[HOMEBREW: <Nome>] <descrição>` da premissa, classifica usando
+/// `HomebrewCategory::infer_from_text` e registra na ficha do protagonista.
+/// Se for `Condition` (maldição/aura persistente), adiciona também em `dnd_stats.conditions`.
+fn apply_premise_homebrews_to_sheet(sheet: &mut WorldEntitySheet, premise: &str) {
+    let mut entries = Vec::new();
+    let mut rest = premise;
+    while let Some(start) = rest.find("[HOMEBREW:") {
+        let after = &rest[start + "[HOMEBREW:".len()..];
+        let Some(end_bracket) = after.find(']') else {
+            break;
+        };
+        let name = after[..end_bracket].trim().to_string();
+        let after_bracket = &after[end_bracket + 1..];
+        let desc_end = after_bracket.find("[HOMEBREW:").unwrap_or(after_bracket.len());
+        let description = after_bracket[..desc_end].trim().to_string();
+        let full_text = format!("{name} {description}");
+        let category = crate::rules::homebrew_category::HomebrewCategory::infer_from_text(&full_text);
+
+        if category == crate::rules::homebrew_category::HomebrewCategory::Condition {
+            if let Some(ref mut dnd) = sheet.dnd_stats {
+                if !dnd.conditions.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+                    dnd.conditions.push(name.clone());
+                }
+            }
+        }
+
+        entries.push(json!({
+            "name": name,
+            "category": format!("{category:?}"),
+            "description": description,
+        }));
+
+        rest = &after_bracket[desc_end..];
+    }
+
+    if !entries.is_empty() {
+        sheet
+            .custom_flags
+            .insert("active_homebrews".to_string(), json!(entries));
+    }
+}
+
 fn build_ready_made_catalog() -> Vec<Value> {
     let mut catalog = vec![
         json!({
@@ -561,7 +630,7 @@ fn build_ready_made_catalog() -> Vec<Value> {
             "premise": "O protagonista beija sua esposa e sai de casa com uma missão: achar a fonte do conhecimento infinito, o pomo de Shagrilá. Por meses ele se vê em uma exaustiva investigação para saber as coordenadas exatas da árvore, que de 500 em 500 anos floresce e gera um fruto que, quando comido, dá ao portador a bênção do conhecimento eterno. Depois de vasculhar bibliotecas e consultar astros, ele descobre que o fruto já está maturando, sai em busca, encontra a árvore e come o fruto — de sabor desagradável — mas não sente nada.\n\nVolta para casa para sua família e, no caminho, estranha que o estalajadeiro, sem ser perguntado, diz que tinha um caso amoroso com o padeiro da vila. Em outra parada, ao se aproximar de um guardador de cavalos, ele confessa que rouba constantemente os pertences de seus clientes. Estranhando este surto de sinceridade, o protagonista não leva muito a sério e chega em casa. Quando vai abraçar a esposa, ela confessa que, durante suas viagens, se deitou com vários homens. Atordoado, ele sai de casa e vai ao septo, onde o septão confessa um assassinato quando ainda era jovem, ao estrangular o tio por causa de 3 vacas. As pessoas entregam o que tentam esquecer, voltam ao normal e não lembram de uma palavra. A cada segredo arrancado, uma marca se grava no peito/torso do protagonista.\n\nEsta é a premissa da história e deve fazer parte integral do prólogo da campanha.\n\n[HOMEBREW: Maldição de Shagrilá] Aura persistente (passiva, fora de batalha, sem concentração), alcance de 3 metros ao redor do protagonista. Qualquer personagem que chegue a menos de 3 metros sofre um teste único com 3 dados (SAB, CAR e INT). Se falhar em 2 dos 3, é atingido pela maldição e confessa imediatamente (se tiver) o segredo mais vergonhoso e escondido da sua vida, voltando ao normal sem lembrar do que disse. A rolagem só acontece uma vez por personagem.",
             "world_briefing": {
                 "public_premise": "Após comer o fruto da árvore de Shagrilá que floresce a cada 500 anos, o protagonista passa a carregar uma aura involuntária que arranca confissões profundas de qualquer pessoa a menos de 3 metros.",
-                "world_setting": "Fantasia Sombria em Estilo Saramago — estradas poeirentas, vilas sustentadas por pequenas mentiras sociais e capelas sombrias.",
+                "world_setting": "Estradas poeirentas, vilas sustentadas por pequenas mentiras sociais e capelas sombrias.",
                 "active_conflicts": [
                     "A Maldição de Shagrilá transforma cada encontro em uma confissão involuntária",
                     "As marcas gravadas no peito/torso aumentam a cada segredo arrancado"
@@ -1088,6 +1157,79 @@ pub async fn create_campaign(
         }
     };
 
+    const BASE_ACTS: u32 = 3;
+    const MAX_ACTS: u32 = 50;
+    const BASE_CAMPAIGN_COST_TOKENS: i64 = 15;
+    const EXTRA_ACT_COST_TOKENS: i64 = 5;
+
+    let manual_acts_count = if origin == "skeleton" {
+        req.manual_skeleton
+            .as_ref()
+            .and_then(|v| v.get("expected_acts"))
+            .and_then(|a| a.as_array())
+            .map(|a| a.len() as u32)
+            .unwrap_or(BASE_ACTS)
+    } else {
+        BASE_ACTS
+    };
+    let target_acts: u32 = req
+        .target_acts
+        .unwrap_or(manual_acts_count)
+        .max(if origin == "skeleton" {
+            manual_acts_count
+        } else {
+            BASE_ACTS
+        })
+        .clamp(BASE_ACTS, MAX_ACTS);
+    let campaign_cost_tokens: i64 =
+        BASE_CAMPAIGN_COST_TOKENS + ((target_acts as i64) - (BASE_ACTS as i64)) * EXTRA_ACT_COST_TOKENS;
+
+    let token_reservation_id: Option<String> = if let (Some(ref auth_user), Some(ref pool)) =
+        (&auth_user_opt, &state.db)
+    {
+        match crate::billing::reserve_tokens(
+            pool,
+            &auth_user.id,
+            campaign_cost_tokens,
+            &format!("create_campaign_{}_acts", target_acts),
+        )
+        .await
+        {
+            Ok(reservation) => Some(reservation.reservation_id),
+            Err(crate::billing::ledger::LedgerError::InsufficientTokens {
+                required,
+                available,
+            }) => {
+                return (
+                    StatusCode::PAYMENT_REQUIRED,
+                    Json(json!({
+                        "status": "error",
+                        "code": "insufficient_tokens",
+                        "target_acts": target_acts,
+                        "required": required,
+                        "available": available,
+                        "message": format!(
+                            "Saldo insuficiente: uma campanha de {} atos custa {} Mission Tokens (você possui {}).",
+                            target_acts, required, available
+                        )
+                    })),
+                );
+            }
+            Err(e) => {
+                eprintln!(">>> [BILLING] Erro ao reservar tokens para campanha: {:?}", e);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "status": "error",
+                        "message": "Erro interno ao validar saldo de Mission Tokens."
+                    })),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let campaign_id = uuid::Uuid::new_v4().to_string();
     let room_code = generate_4letter_room_code();
     let host_id = format!("player_host_{}", &uuid::Uuid::new_v4().to_string()[..6]);
@@ -1277,6 +1419,9 @@ pub async fn create_campaign(
     // 3. Gera ou carrega o Esqueleto Narrativo Oculto
     let hidden_skeleton = if origin == "skeleton" {
         let Some(ref manual_val) = req.manual_skeleton else {
+            if let (Some(res_id), Some(ref pool)) = (token_reservation_id.as_deref(), &state.db) {
+                let _ = crate::billing::refund_reservation(pool, res_id).await;
+            }
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
@@ -1288,6 +1433,9 @@ pub async fn create_campaign(
         match parse_manual_skeleton(manual_val, &effective_premise, &effective_literary_style) {
             Ok(s) => s,
             Err(msg) => {
+                if let (Some(res_id), Some(ref pool)) = (token_reservation_id.as_deref(), &state.db) {
+                    let _ = crate::billing::refund_reservation(pool, res_id).await;
+                }
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "status": "error", "message": msg })),
@@ -1295,13 +1443,22 @@ pub async fn create_campaign(
             }
         }
     } else if state.skeleton_agent.has_llm() {
-        state
+        publish_campaign_progress(
+            req.progress_job_id.as_deref(),
+            25,
+            &format!(
+                "Gemini Helium arquitetando {} atos e DeepSeek revisando o esqueleto...",
+                target_acts
+            ),
+        );
+        let skel = state
             .skeleton_agent
-            .generate_skeleton(
+            .generate_skeleton_with_acts(
                 &enriched_premise,
                 &effective_literary_style,
                 &req.ai_creative_freedom,
                 &effective_style,
+                target_acts,
             )
             .await
             .unwrap_or_else(|_| {
@@ -1311,7 +1468,13 @@ pub async fn create_campaign(
                     &effective_literary_style,
                     &effective_style,
                 )
-            })
+            });
+        publish_campaign_progress(
+            req.progress_job_id.as_deref(),
+            90,
+            "Esqueleto aprovado! Preparando o Lobby da Campanha...",
+        );
+        skel
     } else {
         build_deterministic_skeleton(
             &effective_title,
@@ -1402,6 +1565,9 @@ pub async fn create_campaign(
                         .map(|v| (v as u8).clamp(1, 20))
                         .unwrap_or(effective_starting_level);
                     apply_starting_level_scaling(&mut sheet, &slot.class_name, hero_lvl, !has_explicit_hp);
+                    if slot.is_host {
+                        apply_premise_homebrews_to_sheet(&mut sheet, &effective_premise);
+                    }
                     let _ = entity_store.save_player_entity(&sheet);
                 } else {
                     let hero_race = hero["race"].as_str().unwrap_or("Humano").to_string();
@@ -1439,6 +1605,9 @@ pub async fn create_campaign(
                         effective_starting_level,
                         direct_hp.is_none(),
                     );
+                    if slot.is_host {
+                        apply_premise_homebrews_to_sheet(&mut hero_sheet, &effective_premise);
+                    }
                     let _ = entity_store.save_player_entity(&hero_sheet);
                 }
             }
@@ -1489,9 +1658,20 @@ pub async fn create_campaign(
         .await
         .insert(room_code.clone(), tx);
 
+    let tokens_charged: i64 = if let (Some(res_id), Some(ref pool)) =
+        (token_reservation_id.as_deref(), &state.db)
+    {
+        if let Err(e) = crate::billing::commit_reservation(pool, res_id).await {
+            eprintln!(">>> [BILLING] Aviso ao confirmar reserva {}: {:?}", res_id, e);
+        }
+        campaign_cost_tokens
+    } else {
+        0
+    };
+
     println!(
-        ">>> [CAMPAIGN] Campanha criada em modo LOBBY! ID: {}, Sala: #{}, Origem: {}, Estilo: {}, Modo: {}",
-        campaign_id, room_code, origin, effective_style, effective_mode
+        ">>> [CAMPAIGN] Campanha criada em modo LOBBY! ID: {}, Sala: #{}, Origem: {}, Estilo: {}, Modo: {}, Atos: {}, Tokens: {}",
+        campaign_id, room_code, origin, effective_style, effective_mode, target_acts, tokens_charged
     );
 
     // Importante: nunca expor hidden_skeleton quando origin == "premise" (mantém oculto dos jogadores)
@@ -1506,6 +1686,8 @@ pub async fn create_campaign(
             "style": effective_style,
             "mode": effective_mode,
             "starting_level": effective_starting_level,
+            "target_acts": target_acts,
+            "tokens_charged": tokens_charged,
             "world_briefing": world_briefing,
             "player_id": host_id,
             "player_number": 1,
@@ -1998,11 +2180,73 @@ pub async fn start_first_scene(
         .to_string()
     };
 
+    let localize_race_pt = |r: &str| -> String {
+        match r.trim().to_lowercase().as_str() {
+            "human" => "Humano",
+            "elf" => "Elfo",
+            "dwarf" => "Anão",
+            "halfling" => "Halfling",
+            "dragonborn" => "Draconato",
+            "gnome" => "Gnomo",
+            "half-elf" | "half_elf" => "Meio-Elfo",
+            "half-orc" | "half_orc" => "Meio-Orc",
+            "tiefling" => "Tiefling",
+            _ => r.trim(),
+        }
+        .to_string()
+    };
+
+    let localize_bg_pt = |bg: &str| -> String {
+        match bg.trim().to_lowercase().as_str() {
+            "acolyte" => "Acólito",
+            "charlatan" => "Charlatão",
+            "criminal" => "Criminoso",
+            "entertainer" => "Artista",
+            "folk_hero" | "folk hero" => "Herói do Povo",
+            "guild_artisan" | "guild artisan" => "Artesão de Guilda",
+            "hermit" => "Eremita",
+            "noble" => "Nobre",
+            "outlander" => "Forasteiro",
+            "sage" => "Sábio",
+            "sailor" => "Marinheiro",
+            "soldier" => "Soldado",
+            "urchin" => "Órfão",
+            _ => bg.trim(),
+        }
+        .to_string()
+    };
+
     let party_names = lobby_heroes
         .iter()
-        .map(|h| format!("{} ({} {})", h.name, h.race, localize_class_pt(&h.class_name)))
+        .map(|h| {
+            let race_pt = localize_race_pt(&h.race);
+            let class_pt = localize_class_pt(&h.class_name);
+            let bg_opt = h
+                .stats
+                .get("background")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(localize_bg_pt);
+            let backstory_opt = h
+                .stats
+                .get("backstory")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut desc = format!("{} ({} {}", h.name, race_pt, class_pt);
+            if let Some(bg) = bg_opt {
+                desc.push_str(&format!(", Antecedente: {}", bg));
+            }
+            if let Some(bs) = backstory_opt {
+                let snippet: String = bs.chars().take(240).collect();
+                desc.push_str(&format!(" — História: {}", snippet));
+            }
+            desc.push(')');
+            desc
+        })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join("; ");
 
     let style_directive = match style.as_str() {
         "roleplay" => "FOCO ROLEPLAY: Priorize diálogo, intriga social, pistas investigativas e tensão diplomática antes de qualquer combate.",
@@ -2020,49 +2264,79 @@ Escreva 100% em Português do Brasil (pt-BR), NUNCA misturando palavras em ingl�
         voice_instruction, style_directive
     );
 
-    let dense_prologue = if state.skeleton_agent.has_llm() {
-        let scene_ctx = format!(
-            "Campanha: {}\nPremissa (ENREDOS E CENAS-CHAVE OBRIGATÓRIOS — dramatize os acontecimentos centrais diretamente no prólogo quando a premissa pedir, NÃO pule como passado já encerrado): {}\nEstilo literário obrigatório: {} ({})\nHeróis escolhidos: {}\nAto 1: {} — {}",
-            title, premise, literary_style, style_directive, party_names, current_act_title, current_act_synopsis
-        );
-        let action_prompt = "Escreva o prólogo de abertura dramatizando os momentos-chave da premissa em cena real (com diálogos e consequências) e inserindo estes heróis no conflito, respeitando rigorosamente o estilo literário pedido e evitando clichês.";
-        match state
-            .orchestrator
-            .generate_refined_narrative_with_style(
-                &scene_ctx,
-                action_prompt,
-                None,
-                Some(&literary_style),
-            )
-            .await
-        {
-            Ok(polished) if !polished.trim().is_empty() => polished,
-            _ => {
-                let prompt = format!(
-                    "{}\n{}",
-                    scene_ctx, action_prompt
-                );
-                crate::llm::generate_text_resilient(
-                    &state.skeleton_agent.gemini,
-                    state.skeleton_agent.deepseek.as_ref(),
-                    &prompt,
-                    &prologue_system_prompt,
+    publish_campaign_progress(
+        req.progress_job_id.as_deref(),
+        25,
+        "Helium + DeepSeek escrevendo o prólogo e Cartógrafo montando o mapa em paralelo...",
+    );
+
+    let prologue_future = async {
+        if state.skeleton_agent.has_llm() {
+            let scene_ctx = format!(
+                "Campanha: {}\nPremissa (ENREDOS E CENAS-CHAVE OBRIGATÓRIOS — dramatize os acontecimentos centrais diretamente no prólogo quando a premissa pedir, NÃO pule como passado já encerrado): {}\nEstilo literário obrigatório: {} ({})\nFicha dos heróis (considere naturalmente raça, classe, antecedente e história pessoal na ambientação e ritmo quando fizer sentido): {}\nAto 1: {} — {}",
+                title, premise, literary_style, style_directive, party_names, current_act_title, current_act_synopsis
+            );
+            let action_prompt = "Escreva o prólogo de abertura dramatizando os momentos-chave da premissa em cena real (com diálogos e consequências) e inserindo estes heróis no conflito, respeitando rigorosamente o estilo literário pedido e levando em conta quem os personagens são (raça, classe e antecedente).";
+            match state
+                .orchestrator
+                .generate_refined_narrative_with_style(
+                    &scene_ctx,
+                    action_prompt,
+                    None,
+                    Some(&literary_style),
                 )
                 .await
-                .unwrap_or_else(|_| {
-                    format!(
-                        "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' ({}): {}.",
-                        title, party_names, current_act_title, premise, current_act_synopsis
+            {
+                Ok(polished) if !polished.trim().is_empty() => polished,
+                _ => {
+                    let prompt = format!("{}\n{}", scene_ctx, action_prompt);
+                    crate::llm::generate_text_resilient(
+                        &state.skeleton_agent.gemini,
+                        state.skeleton_agent.deepseek.as_ref(),
+                        &prompt,
+                        &prologue_system_prompt,
                     )
-                })
+                    .await
+                    .unwrap_or_else(|_| {
+                        format!(
+                            "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' ({}): {}.",
+                            title, party_names, current_act_title, premise, current_act_synopsis
+                        )
+                    })
+                }
             }
+        } else {
+            format!(
+                "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' para enfrentar o conflito que ameaça o reino: {}.",
+                title, party_names, current_act_title, premise
+            )
         }
-    } else {
-        format!(
-            "Sob o peso de '{}', os heróis {} cruzam o limiar de '{}' para enfrentar o conflito que ameaça o reino: {}.",
-            title, party_names, current_act_title, premise
-        )
     };
+
+    let scene_future = async {
+        if state.environment_agent.has_llm() {
+            Some(
+                generate_and_hydrate_act_scene(
+                    &state,
+                    &mut camp_snapshot,
+                    req.title.clone(),
+                    req.location.clone(),
+                    Vec::new(),
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+
+    let (dense_prologue, generated_scene_opt) = tokio::join!(prologue_future, scene_future);
+
+    publish_campaign_progress(
+        req.progress_job_id.as_deref(),
+        90,
+        "Prólogo polido e mapa tático prontos! Salvando campanha...",
+    );
 
     camp_snapshot.world_prologue = Some(dense_prologue.clone());
     if let Some(ref mut m) = camp_snapshot.manifest {
@@ -2081,15 +2355,8 @@ Escreva 100% em Português do Brasil (pt-BR), NUNCA misturando palavras em ingl�
         let _ = chronicle.append_entry(&mut initial_entry);
     }
 
-    let first_scene = if state.environment_agent.has_llm() {
-        generate_and_hydrate_act_scene(
-            &state,
-            &mut camp_snapshot,
-            req.title.clone(),
-            req.location.clone(),
-            Vec::new(),
-        )
-        .await
+    let first_scene = if let Some(sc) = generated_scene_opt {
+        sc
     } else {
         let existing_players = camp_snapshot
             .get_entity_store()
@@ -3106,6 +3373,13 @@ pub async fn delete_saved_campaign(
         );
     }
 
+    let fb = crate::firebase::FirebaseClient::global();
+    if fb.config.is_firestore_enabled() {
+        if let Err(err) = fb.firestore_delete("campaigns", &campaign_id).await {
+            eprintln!(">>> [CAMPAIGNS:FIRESTORE] Falha ao remover campanha {campaign_id}: {err}");
+        }
+    }
+
     println!(">>> [CAMPAIGN] Campanha excluída permanentemente: ID={}", campaign_id);
 
     (
@@ -3546,6 +3820,8 @@ mod tests {
             manual_skeleton: None,
             starting_level: None,
             protagonist_name: None,
+            progress_job_id: None,
+            target_acts: None,
         }
     }
 
@@ -4145,6 +4421,7 @@ mod tests {
                 location: None,
                 player_id: Some(host_id.clone()),
                 player_code: Some(host_code.clone()),
+                progress_job_id: None,
             })),
         )
         .await;

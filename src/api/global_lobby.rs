@@ -186,6 +186,7 @@ impl GlobalLobbyStore {
     }
 
     async fn persist_snapshot_async(&self, items: Vec<GlobalLobbyListing>) -> Result<(), String> {
+        let rtdb_payload = serde_json::to_value(&items).ok();
         let storage_path = self.storage_path.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(parent) = storage_path.parent() {
@@ -210,10 +211,41 @@ impl GlobalLobbyStore {
                 .map_err(|e| format!("Failed to write temp global lobby file: {e}"))?;
             fs::rename(&tmp_path, &storage_path)
                 .map_err(|e| format!("Failed to replace global lobby file: {e}"))?;
-            Ok(())
+            Ok::<(), String>(())
         })
         .await
-        .map_err(|e| format!("Persist task join error: {e}"))?
+        .map_err(|e| format!("Persist task join error: {e}"))??;
+
+        let fb = crate::firebase::FirebaseClient::global();
+        if fb.config.is_rtdb_enabled() {
+            if let Some(val) = rtdb_payload {
+                if let Err(err) = fb.rtdb_put("global_lobby/listings", &val).await {
+                    eprintln!(">>> [LOBBY:RTDB] Falha ao sincronizar global_lobby no RTDB: {err}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn hydrate_from_rtdb(&self) {
+        let fb = crate::firebase::FirebaseClient::global();
+        if !fb.config.is_rtdb_enabled() {
+            return;
+        }
+        match fb.rtdb_get("global_lobby/listings").await {
+            Ok(Some(val)) => {
+                if let Ok(items) = serde_json::from_value::<Vec<GlobalLobbyListing>>(val) {
+                    let count = items.len();
+                    let mut guard = self.listings.write().await;
+                    *guard = items;
+                    println!(">>> [LOBBY:RTDB] {count} anúncio(s) do Lobby Global restaurado(s) do RTDB.");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(">>> [LOBBY:RTDB] Erro ao hidratar global_lobby: {err}");
+            }
+        }
     }
 
     pub async fn list_filtered(
@@ -846,6 +878,10 @@ fn normalize_refund_buckets(c: &VaquinhaContribution) -> (i64, i64, i64) {
 fn global_store() -> &'static Arc<GlobalLobbyStore> {
     static STORE: OnceLock<Arc<GlobalLobbyStore>> = OnceLock::new();
     STORE.get_or_init(|| Arc::new(GlobalLobbyStore::with_path(DEFAULT_STORAGE_PATH)))
+}
+
+pub async fn hydrate_global_lobby_from_rtdb() {
+    global_store().hydrate_from_rtdb().await;
 }
 
 async fn resolve_user_name(state: &ServerState, user_id: &str) -> String {

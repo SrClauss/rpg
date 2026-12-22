@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { User, Users, Shield, X, LogIn, PlusCircle } from 'lucide-react';
 import { useI18nStore } from '../../stores/useI18nStore';
+import { useAuthStore } from '../../stores/useAuthStore';
 
 export type WorkspaceTab = 'login' | 'lobby' | 'admin';
 
@@ -32,22 +33,13 @@ export const AuthLobbyAdminModal: React.FC<AuthLobbyAdminModalProps> = ({
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setStatusMsg(t('authenticating'));
-    try {
-      const res = await fetch(`${API_BASE}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
-      });
-      const data = await res.json();
-      if (res.ok && data.token) {
-        localStorage.setItem('rpg_token', data.token);
-        setStatusMsg(t('loginSuccess'));
-        onAuthenticated?.(email, data.token);
-      } else {
-        setStatusMsg(data.message || t('invalidCredentials'));
-      }
-    } catch {
-      setStatusMsg(t('offlineLocalSession'));
+    const ok = await useAuthStore.getState().login(email, password);
+    const { token, error } = useAuthStore.getState();
+    if (ok && token) {
+      setStatusMsg(t('loginSuccess'));
+      onAuthenticated?.(email, token);
+    } else {
+      setStatusMsg(error || t('invalidCredentials'));
     }
   };
 

@@ -386,9 +386,10 @@ export const CampaignTablePage: React.FC = () => {
             : Array.isArray(eData)
             ? eData
             : [];
-          if (pList.length > 0) {
+          const allEntities = [...pList, ...wList] as WorldEntitySheet[];
+          if (allEntities.length > 0) {
             mergePlayerEntitiesToStore(
-              pList as WorldEntitySheet[],
+              allEntities,
               lobbyHeroesRef.current,
               latestParticipants
             );

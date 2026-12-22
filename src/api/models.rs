@@ -109,6 +109,11 @@ pub struct CreateCampaignRequest {
     #[serde(default)]
     #[schema(example = "Clausemberg")]
     pub protagonist_name: Option<String>,
+    #[serde(default)]
+    #[schema(example = 3)]
+    pub target_acts: Option<u32>,
+    #[serde(default)]
+    pub progress_job_id: Option<String>,
 }
 
 fn default_lobby_race() -> String {
@@ -155,6 +160,8 @@ pub struct StartFirstSceneRequest {
     pub player_id: Option<String>,
     #[serde(default)]
     pub player_code: Option<String>,
+    #[serde(default)]
+    pub progress_job_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, ToSchema)]
@@ -402,15 +409,32 @@ pub struct RegisterRequest {
     pub name: String,
     #[schema(example = "SenhaSegura123!")]
     pub password: String,
-    #[schema(example = "host")]
-    pub role: Option<String>,
     #[serde(default)]
     pub preferred_locale: Option<String>,
+    #[serde(default)]
+    #[schema(example = "LOREIA-ABCD-1234")]
+    pub invite_code: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, ToSchema)]
 pub struct VerifyEmailRequest {
     pub token: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, ToSchema)]
+pub struct FirebaseAuthRequest {
+    pub id_token: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub preferred_locale: Option<String>,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, ToSchema)]
+pub struct ValidateInviteRequest {
+    pub invite_code: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, ToSchema)]

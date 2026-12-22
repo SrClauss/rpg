@@ -194,6 +194,7 @@ impl CampaignState {
             let content = serde_json::to_string_pretty(manifest)
                 .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
             Self::atomic_write(path, &content)?;
+            self.sync_campaign_to_firestore_bg();
         }
         Ok(())
     }
@@ -223,7 +224,31 @@ impl CampaignState {
         } else if path.exists() {
             let _ = fs::remove_file(path);
         }
+        self.sync_campaign_to_firestore_bg();
         Ok(())
+    }
+
+    /// Espelha a pasta da campanha (`manifest.json`, `active_scene.json`, `chronicle_log.jsonl`, `entities/`)
+    /// no Firestore (`campaigns/{campaign_id}`) em background quando o Firestore está habilitado.
+    pub fn sync_campaign_to_firestore_bg(&self) {
+        let fb = crate::firebase::FirebaseClient::global();
+        if !fb.config.is_firestore_enabled() {
+            return;
+        }
+        let campaign_id = self.campaign_id.clone();
+        let dir = self.campaign_dir();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let bundle = tokio::task::spawn_blocking(move || build_campaign_firestore_bundle(&campaign_id, &dir))
+                    .await
+                    .ok();
+                if let Some((cid, payload)) = bundle {
+                    if let Err(err) = fb.firestore_set_json("campaigns", &cid, &payload).await {
+                        eprintln!(">>> [CAMPAIGNS:FIRESTORE] Falha ao sincronizar campanha {cid}: {err}");
+                    }
+                }
+            });
+        }
     }
 
     pub fn load_active_scene(&mut self) -> Result<Option<LivingScene>, Error> {
@@ -299,5 +324,95 @@ impl CampaignState {
 
         let state: CampaignState = bincode::deserialize(&buffer)?;
         Ok(state)
+    }
+}
+
+fn read_json_dir_map(dir: &Path) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let (Some(fname), Ok(raw)) = (p.file_name().and_then(|s| s.to_str()), fs::read_to_string(&p)) {
+                    map.insert(fname.to_string(), serde_json::Value::String(raw));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn build_campaign_firestore_bundle(campaign_id: &str, dir: &Path) -> (String, serde_json::Value) {
+    let manifest_raw = fs::read_to_string(dir.join("manifest.json")).ok();
+    let active_scene_raw = fs::read_to_string(dir.join("active_scene.json")).ok();
+    let chronicle_raw = fs::read_to_string(dir.join("chronicle_log.jsonl")).ok();
+    let players = read_json_dir_map(&dir.join("entities").join("players"));
+    let world = read_json_dir_map(&dir.join("entities").join("world"));
+
+    let payload = serde_json::json!({
+        "campaign_id": campaign_id,
+        "manifest_raw": manifest_raw,
+        "active_scene_raw": active_scene_raw,
+        "chronicle_raw": chronicle_raw,
+        "players": players,
+        "world": world,
+    });
+    (campaign_id.to_string(), payload)
+}
+
+/// Restaura todas as campanhas salvas no Firestore (`campaigns`) para `data/campaigns/{id}/` no boot.
+pub async fn hydrate_campaigns_from_firestore() {
+    let fb = crate::firebase::FirebaseClient::global();
+    if !fb.config.is_firestore_enabled() {
+        return;
+    }
+    match fb.firestore_list_json("campaigns").await {
+        Ok(docs) => {
+            let mut loaded = 0usize;
+            for (doc_id, val) in docs {
+                let cid = val["campaign_id"].as_str().unwrap_or(&doc_id).to_string();
+                if cid.is_empty() || cid.contains('/') || cid.contains("..") {
+                    continue;
+                }
+                let base_dir = PathBuf::from("data").join("campaigns").join(&cid);
+                let players_dir = base_dir.join("entities").join("players");
+                let world_dir = base_dir.join("entities").join("world");
+                let _ = tokio::fs::create_dir_all(&players_dir).await;
+                let _ = tokio::fs::create_dir_all(&world_dir).await;
+
+                if let Some(raw) = val["manifest_raw"].as_str() {
+                    let _ = tokio::fs::write(base_dir.join("manifest.json"), raw).await;
+                }
+                if let Some(raw) = val["active_scene_raw"].as_str() {
+                    let _ = tokio::fs::write(base_dir.join("active_scene.json"), raw).await;
+                }
+                if let Some(raw) = val["chronicle_raw"].as_str() {
+                    let _ = tokio::fs::write(base_dir.join("chronicle_log.jsonl"), raw).await;
+                }
+                if let Some(players) = val["players"].as_object() {
+                    for (fname, content) in players {
+                        if let Some(raw) = content.as_str() {
+                            if !fname.contains('/') && !fname.contains("..") {
+                                let _ = tokio::fs::write(players_dir.join(fname), raw).await;
+                            }
+                        }
+                    }
+                }
+                if let Some(world) = val["world"].as_object() {
+                    for (fname, content) in world {
+                        if let Some(raw) = content.as_str() {
+                            if !fname.contains('/') && !fname.contains("..") {
+                                let _ = tokio::fs::write(world_dir.join(fname), raw).await;
+                            }
+                        }
+                    }
+                }
+                loaded += 1;
+            }
+            println!(">>> [CAMPAIGNS:FIRESTORE] {loaded} campanha(s) restaurada(s) do Firestore.");
+        }
+        Err(err) => {
+            eprintln!(">>> [CAMPAIGNS:FIRESTORE] Erro ao hidratar campanhas: {err}");
+        }
     }
 }

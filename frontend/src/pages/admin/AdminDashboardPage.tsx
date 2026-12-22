@@ -7,6 +7,7 @@ import {
   BookOpen,
   FileText,
   ClipboardList,
+  Ticket,
   RefreshCw,
   LogOut,
   AlertCircle,
@@ -20,6 +21,7 @@ import {
   type AdminCampaignDetail,
   type AdminCampaignSummary,
   type AdminFinance,
+  type AdminInvite,
   type AdminMetrics,
   type AdminPremise,
   type AdminPremisePreviewResponse,
@@ -30,9 +32,10 @@ import { FinanceTab } from './FinanceTab';
 import { UsersTab } from './UsersTab';
 import { CampaignsTab } from './CampaignsTab';
 import { PremisesTab } from './PremisesTab';
+import { InvitesTab } from './InvitesTab';
 import { AuditTab } from './AuditTab';
 
-type AdminTabId = 'finance' | 'users' | 'campaigns' | 'premises' | 'audit';
+type AdminTabId = 'finance' | 'users' | 'campaigns' | 'premises' | 'invites' | 'audit';
 
 interface FeedbackBanner {
   type: 'success' | 'error';
@@ -44,6 +47,7 @@ const TABS: Array<{ id: AdminTabId; label: string; icon: React.FC<{ className?: 
   { id: 'users', label: 'Usuários', icon: Users },
   { id: 'campaigns', label: 'Campanhas', icon: BookOpen },
   { id: 'premises', label: 'Premissas & Conteúdo', icon: FileText },
+  { id: 'invites', label: 'Convites', icon: Ticket },
   { id: 'audit', label: 'Auditoria', icon: ClipboardList },
 ];
 
@@ -63,6 +67,7 @@ export const AdminDashboardPage: React.FC = () => {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [campaigns, setCampaigns] = useState<AdminCampaignSummary[]>([]);
   const [premises, setPremises] = useState<AdminPremise[]>([]);
+  const [invites, setInvites] = useState<AdminInvite[]>([]);
   const [auditEntries, setAuditEntries] = useState<AdminAuditEntry[]>([]);
 
   const handleApiError = useCallback(
@@ -113,6 +118,9 @@ export const AdminDashboardPage: React.FC = () => {
         } else if (tab === 'premises') {
           const res = await adminFetch<{ premises: AdminPremise[] }>('/api/admin/premises', token);
           setPremises(res.premises || []);
+        } else if (tab === 'invites') {
+          const res = await adminFetch<{ invites: AdminInvite[] }>('/api/admin/invites', token);
+          setInvites(res.invites || []);
         } else if (tab === 'audit') {
           const res = await adminFetch<{ entries: AdminAuditEntry[] }>('/api/admin/audit', token);
           setAuditEntries(res.entries || []);
@@ -472,6 +480,41 @@ export const AdminDashboardPage: React.FC = () => {
                 onPreviewPremise={handlePreviewPremise}
                 onTogglePublish={handleTogglePublish}
                 onDeletePremise={handleDeletePremise}
+              />
+            )}
+            {activeTab === 'invites' && (
+              <InvitesTab
+                invites={invites}
+                isLoading={isLoading}
+                onCreateInvites={async (payload) => {
+                  try {
+                    const res = await adminFetch<{ created?: AdminInvite[] }>(
+                      '/api/admin/invites',
+                      token,
+                      { method: 'POST', body: JSON.stringify(payload) },
+                    );
+                    setFeedback({
+                      type: 'success',
+                      message: `${res.created?.length || 1} convite(s) gerado(s) com sucesso.`,
+                    });
+                    await loadTab('invites');
+                    return true;
+                  } catch (err) {
+                    handleApiError(err);
+                    return false;
+                  }
+                }}
+                onDeleteInvite={async (code) => {
+                  try {
+                    await adminFetch(`/api/admin/invites/${encodeURIComponent(code)}`, token, {
+                      method: 'DELETE',
+                    });
+                    setFeedback({ type: 'success', message: `Convite ${code} excluído.` });
+                    await loadTab('invites');
+                  } catch (err) {
+                    handleApiError(err);
+                  }
+                }}
               />
             )}
             {activeTab === 'audit' && <AuditTab entries={auditEntries} isLoading={isLoading} />}

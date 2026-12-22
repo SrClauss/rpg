@@ -229,18 +229,63 @@ pub async fn generate_and_hydrate_act_scene(
     if let Ok(store) = camp_snapshot.get_entity_store() {
         for np in &npc_participants {
             if store.get_world_entity(&np.id).ok().flatten().is_none() {
+                let mut ai_sheet = crate::llm::environment_agent::take_ai_npc_sheet(&np.name);
+                if ai_sheet.is_none() {
+                    let prompt = format!(
+                        "Crie a ficha D&D 5e JSON para o NPC '{}' na cena '{}' ({}). \
+Responda APENAS JSON puro no formato: \
+{{\"description\":\"papel e aparência\",\"max_hp\":18,\"armor_class\":12,\"ability_scores\":{{\"STR\":10,\"DEX\":10,\"CON\":12,\"INT\":12,\"WIS\":14,\"CHA\":11}}}}",
+                        np.name, new_scene.title, new_scene.location
+                    );
+                    if let Ok(generated) = crate::llm::generate_json_resilient(
+                        &state.environment_agent.gemini,
+                        state.environment_agent.deepseek.as_ref(),
+                        "Você é um mestre de D&D 5e. Responda apenas JSON válido.",
+                        &prompt,
+                    )
+                    .await
+                    {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&generated) {
+                            ai_sheet = Some(parsed);
+                        }
+                    }
+                }
+                let description = ai_sheet
+                    .as_ref()
+                    .and_then(|s| s["description"].as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        format!("Entidade ativa na cena '{}' ({})", new_scene.title, new_scene.location)
+                    });
                 let mut sheet = WorldEntitySheet::new(
                     &np.id,
                     &np.name,
                     EntityType::Npc,
-                    &format!("Entidade ativa na cena '{}' ({})", new_scene.title, new_scene.location),
+                    &description,
                 );
-                let dnd = EntityDndStats::inferred_for_npc(
-                    &np.name,
-                    &sheet.description,
-                    np.max_hp,
-                    np.armor_class,
-                );
+                let mut dnd = EntityDndStats::default();
+                dnd.max_hp = np.max_hp;
+                dnd.current_hp = np.current_hp;
+                dnd.armor_class = np.armor_class;
+                if let Some(ai) = ai_sheet {
+                    if let Some(hp) = ai["max_hp"].as_i64() {
+                        let hp = hp.clamp(1, 500) as i32;
+                        dnd.max_hp = hp;
+                        dnd.current_hp = hp;
+                    }
+                    if let Some(ac) = ai["armor_class"].as_i64() {
+                        dnd.armor_class = ac.clamp(6, 25) as i32;
+                    }
+                    if let Some(scores) = ai["ability_scores"].as_object() {
+                        for key in ["STR", "DEX", "CON", "INT", "WIS", "CHA"] {
+                            if let Some(v) = scores.get(key).and_then(|v| v.as_i64()) {
+                                dnd.ability_scores.insert(key.to_string(), v.clamp(1, 30) as i32);
+                            }
+                        }
+                    }
+                }
                 sheet.dnd_stats = Some(dnd);
                 let _ = store.save_world_entity(&sheet);
             }

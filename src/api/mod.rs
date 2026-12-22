@@ -76,6 +76,10 @@ pub fn app_router(server_state: ServerState) -> Router {
         .merge(webhooks_outbound::webhooks_outbound_router())
         .merge(ws_router())
         .merge(swagger_router())
+        .layer(axum::middleware::from_fn_with_state(
+            server_state.clone(),
+            middleware::firestore_route_logger,
+        ))
         .layer(cors)
         .with_state(server_state)
 }

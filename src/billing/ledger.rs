@@ -159,6 +159,7 @@ pub async fn reserve_tokens(
     .await?;
 
     tx.commit().await?;
+    sync_wallet_to_firestore(pool, user_id).await;
 
     Ok(TokenReservation {
         reservation_id,
@@ -246,6 +247,7 @@ pub async fn refund_reservation(pool: &SqlitePool, reservation_id: &str) -> Resu
     .await?;
 
     tx.commit().await?;
+    sync_wallet_to_firestore(pool, &user_id).await;
     Ok(())
 }
 
@@ -300,6 +302,7 @@ pub async fn credit_pack(
     .await?;
 
     tx.commit().await?;
+    sync_wallet_to_firestore(pool, user_id).await;
     Ok(())
 }
 
@@ -374,6 +377,7 @@ pub async fn refund_vaquinha_tokens(
     .await?;
 
     tx.commit().await?;
+    sync_wallet_to_firestore(pool, user_id).await;
     Ok(())
 }
 
@@ -442,6 +446,7 @@ pub async fn grant_starter_tokens(pool: &SqlitePool, user_id: &str) -> Result<bo
     .await?;
 
     tx.commit().await?;
+    sync_wallet_to_firestore(pool, user_id).await;
     Ok(true)
 }
 
@@ -628,12 +633,145 @@ pub async fn admin_adjust_tokens(
     .await?;
 
     tx.commit().await?;
+    sync_wallet_to_firestore(pool, user_id).await;
 
     Ok(WalletBalance {
         starter_balance: new_starter,
         sub_balance: new_sub,
         pack_balance: new_pack,
     })
+}
+
+/// Espelha a carteira de tokens e as últimas movimentações do usuário no Firestore (`token_wallets/{user_id}`).
+pub async fn sync_wallet_to_firestore(pool: &SqlitePool, user_id: &str) {
+    let fb = crate::firebase::FirebaseClient::global();
+    if !fb.config.is_firestore_enabled() {
+        return;
+    }
+
+    let wallet: Option<(i64, i64, i64, String)> = sqlx::query_as(
+        "SELECT starter_balance, sub_balance, pack_balance, updated_at \
+         FROM token_wallets WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+
+    let Some((starter_balance, sub_balance, pack_balance, updated_at)) = wallet else {
+        return;
+    };
+
+    let ledger_rows: Vec<(String, String, i64, i64, i64, i64, i64, String, Option<String>, Option<String>, String)> =
+        sqlx::query_as(
+            "SELECT id, entry_type, starter_delta, sub_delta, pack_delta, total_delta, balance_after, status, reference_id, metadata_json, created_at \
+             FROM token_ledger WHERE user_id = ? ORDER BY created_at DESC LIMIT 100",
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+
+    let entries: Vec<serde_json::Value> = ledger_rows
+        .into_iter()
+        .map(
+            |(id, entry_type, s, sub, p, total, bal_after, status, ref_id, meta, created_at)| {
+                serde_json::json!({
+                    "id": id,
+                    "entry_type": entry_type,
+                    "starter_delta": s,
+                    "sub_delta": sub,
+                    "pack_delta": p,
+                    "total_delta": total,
+                    "balance_after": bal_after,
+                    "status": status,
+                    "reference_id": ref_id,
+                    "metadata_json": meta,
+                    "created_at": created_at,
+                })
+            },
+        )
+        .collect();
+
+    let payload = serde_json::json!({
+        "user_id": user_id,
+        "starter_balance": starter_balance,
+        "sub_balance": sub_balance,
+        "pack_balance": pack_balance,
+        "updated_at": updated_at,
+        "ledger": entries,
+    });
+
+    if let Err(err) = fb.firestore_set_json("token_wallets", user_id, &payload).await {
+        eprintln!(">>> [BILLING:FIRESTORE] Falha ao sincronizar carteira de {user_id}: {err}");
+    }
+}
+
+/// Restaura carteiras de tokens e extrato do Firestore para o SQLite local no boot do servidor.
+pub async fn hydrate_billing_from_firestore(pool: &SqlitePool) {
+    let fb = crate::firebase::FirebaseClient::global();
+    if !fb.config.is_firestore_enabled() {
+        return;
+    }
+    match fb.firestore_list_json("token_wallets").await {
+        Ok(docs) => {
+            let mut wallets_loaded = 0usize;
+            for (doc_id, val) in docs {
+                let user_id = val["user_id"].as_str().unwrap_or(&doc_id);
+                let starter = val["starter_balance"].as_i64().unwrap_or(0);
+                let sub = val["sub_balance"].as_i64().unwrap_or(0);
+                let pack = val["pack_balance"].as_i64().unwrap_or(0);
+                let updated_at = val["updated_at"].as_str().unwrap_or("");
+
+                if sqlx::query(
+                    "INSERT OR REPLACE INTO token_wallets \
+                     (user_id, starter_balance, sub_balance, pack_balance, updated_at) \
+                     VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(user_id)
+                .bind(starter)
+                .bind(sub)
+                .bind(pack)
+                .bind(updated_at)
+                .execute(pool)
+                .await
+                .is_ok()
+                {
+                    wallets_loaded += 1;
+                }
+
+                if let Some(entries) = val["ledger"].as_array() {
+                    for e in entries {
+                        let Some(id) = e["id"].as_str() else { continue };
+                        let entry_type = e["entry_type"].as_str().unwrap_or("UNKNOWN");
+                        let _ = sqlx::query(
+                            "INSERT OR IGNORE INTO token_ledger \
+                             (id, user_id, entry_type, starter_delta, sub_delta, pack_delta, total_delta, balance_after, status, reference_id, metadata_json, created_at) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        )
+                        .bind(id)
+                        .bind(user_id)
+                        .bind(entry_type)
+                        .bind(e["starter_delta"].as_i64().unwrap_or(0))
+                        .bind(e["sub_delta"].as_i64().unwrap_or(0))
+                        .bind(e["pack_delta"].as_i64().unwrap_or(0))
+                        .bind(e["total_delta"].as_i64().unwrap_or(0))
+                        .bind(e["balance_after"].as_i64().unwrap_or(0))
+                        .bind(e["status"].as_str().unwrap_or("COMMITTED"))
+                        .bind(e["reference_id"].as_str())
+                        .bind(e["metadata_json"].as_str())
+                        .bind(e["created_at"].as_str().unwrap_or(""))
+                        .execute(pool)
+                        .await;
+                    }
+                }
+            }
+            println!(">>> [BILLING:FIRESTORE] {wallets_loaded} carteira(s) de tokens restaurada(s) do Firestore.");
+        }
+        Err(err) => {
+            eprintln!(">>> [BILLING:FIRESTORE] Erro ao hidratar carteiras: {err}");
+        }
+    }
 }
 
 #[cfg(test)]

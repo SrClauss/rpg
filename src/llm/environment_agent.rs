@@ -11,8 +11,33 @@ use crate::rules::resolver::RulesResolver;
 use crate::state::CampaignState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::error::Error;
 use std::str::FromStr;
+use std::sync::{Mutex, OnceLock};
+
+fn ai_npc_sheet_cache() -> &'static Mutex<HashMap<String, Value>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register_ai_npc_sheets(sheets: &[Value]) {
+    if let Ok(mut cache) = ai_npc_sheet_cache().lock() {
+        for sheet in sheets {
+            if let Some(name) = sheet["name"].as_str() {
+                let key = name.trim().to_lowercase();
+                if !key.is_empty() {
+                    cache.insert(key, sheet.clone());
+                }
+            }
+        }
+    }
+}
+
+pub fn take_ai_npc_sheet(name: &str) -> Option<Value> {
+    let key = name.trim().to_lowercase();
+    ai_npc_sheet_cache().lock().ok()?.remove(&key)
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct EnvironmentTurnOutput {
@@ -123,6 +148,16 @@ Você DEVE responder APENAS com um JSON puro válido no seguinte formato:
   \"active_npcs\": [
     \"Nome do NPC ou Inimigo 1 presente na cena\",
     \"Nome do NPC ou Inimigo 2 presente na cena\"
+  ],
+  \"npc_sheets\": [
+    {{
+      \"name\": \"Nome exato igual ao de active_npcs\",
+      \"role\": \"cleric | fighter | rogue | wizard | noble | commoner | monster\",
+      \"description\": \"Papel, aparência e temperamento deste NPC na cena\",
+      \"max_hp\": 18,
+      \"armor_class\": 12,
+      \"ability_scores\": {{ \"STR\": 9, \"DEX\": 10, \"CON\": 12, \"INT\": 13, \"WIS\": 16, \"CHA\": 14 }}
+    }}
   ],
   \"scene_loot\": [
     {{
@@ -303,6 +338,10 @@ REGRA PARA `obstacles`: Gere entre 4 e 7 elementos táticos coerentes com `locat
                     })
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| vec![format!("Personagens de {}", act_title)]);
+
+                if let Some(sheets_arr) = parsed["npc_sheets"].as_array() {
+                    register_ai_npc_sheets(sheets_arr);
+                }
 
                 let scenario_options: Vec<Value> = parsed["scenario_options"]
                     .as_array()

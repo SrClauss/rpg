@@ -194,12 +194,18 @@ pub async fn generate_story(
                         .replace(|c: char| !c.is_alphanumeric(), "_")
                 );
                 if matches!(store.get_world_entity(&npc_id), Ok(None)) {
+                    let description = format!("Antagonista/NPC do Ato 1: {}", skeleton.premise);
                     let sheet = WorldEntitySheet {
                         id: npc_id,
-                        name: boss_name,
+                        name: boss_name.clone(),
                         entity_type: EntityType::Npc,
-                        dnd_stats: Some(EntityDndStats::default()),
-                        description: format!("Antagonista/NPC do Ato 1: {}", skeleton.premise),
+                        dnd_stats: Some(EntityDndStats::inferred_for_npc(
+                            &boss_name,
+                            &description,
+                            30,
+                            12,
+                        )),
+                        description,
                         memory_impacts: Vec::new(),
                         custom_flags: std::collections::HashMap::new(),
                     };

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { LiveProgressBar } from '../components/LiveProgressBar';
 import {
   ArrowLeft,
   BookOpen,
@@ -163,6 +164,7 @@ export const CampaignLobbyPage: React.FC = () => {
 
   // Start first scene double-submit guard
   const [startingScene, setStartingScene] = useState(false);
+  const [progressJobId, setProgressJobId] = useState<string | null>(null);
   const startingSceneRef = useRef(false);
 
   const playerSession: StoredPlayerSession = useMemo(() => {
@@ -585,6 +587,11 @@ export const CampaignLobbyPage: React.FC = () => {
   const handleStartFirstScene = async () => {
     if (startingSceneRef.current || lobbyHeroes.length === 0) return;
     startingSceneRef.current = true;
+    const jobId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `scene_${Date.now()}`;
+    setProgressJobId(jobId);
     setStartingScene(true);
     setError(null);
     try {
@@ -596,6 +603,7 @@ export const CampaignLobbyPage: React.FC = () => {
           body: JSON.stringify({
             player_id: playerSession.player_id || currentPlayerId,
             player_code: playerSession.player_code,
+            progress_job_id: jobId,
           }),
         }
       );
@@ -1251,29 +1259,41 @@ export const CampaignLobbyPage: React.FC = () => {
 
       {/* Bottom Action Bar */}
       <footer className="bg-slate-900 border-t border-slate-800 px-4 py-3 sticky bottom-0 z-20">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="text-xs text-slate-400 flex items-center gap-2">
-            <BookOpen className="w-4 h-4 text-amber-400" />
-            <span>
-              {lobbyHeroes.length > 0
-                ? `${lobbyHeroes.length} ${jt('lobbyReadyCountSuffix')}`
-                : jt('lobbySelectAtLeastOne')}
-            </span>
-          </div>
+        <div className="max-w-7xl mx-auto space-y-2.5">
+          <LiveProgressBar
+            jobId={progressJobId}
+            active={startingScene}
+            defaultStages={[
+              { pct: 20, label: 'Helium escrevendo o prólogo e Cartógrafo montando o mapa em paralelo...' },
+              { pct: 52, label: 'DeepSeek fazendo a revisão editorial do prólogo...' },
+              { pct: 78, label: 'Helium aplicando o polimento literário final...' },
+              { pct: 93, label: 'Sincronizando cena viva e entrando na mesa...' },
+            ]}
+          />
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="text-xs text-slate-400 flex items-center gap-2">
+              <BookOpen className="w-4 h-4 text-amber-400" />
+              <span>
+                {lobbyHeroes.length > 0
+                  ? `${lobbyHeroes.length} ${jt('lobbyReadyCountSuffix')}`
+                  : jt('lobbySelectAtLeastOne')}
+              </span>
+            </div>
 
-          <button
-            type="button"
-            disabled={startingScene || lobbyHeroes.length === 0}
-            onClick={() => void handleStartFirstScene()}
-            className="w-full sm:w-auto px-6 py-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 disabled:opacity-40 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center gap-2 shadow-lg cursor-pointer"
-          >
-            <Swords className="w-4 h-4" />
-            <span>
-              {startingScene
-                ? jt('lobbyGeneratingFirstScene')
-                : jt('lobbyStartFirstSceneBtn')}
-            </span>
-          </button>
+            <button
+              type="button"
+              disabled={startingScene || lobbyHeroes.length === 0}
+              onClick={() => void handleStartFirstScene()}
+              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 disabled:opacity-40 text-slate-950 font-extrabold text-sm inline-flex items-center justify-center gap-2 shadow-lg cursor-pointer"
+            >
+              <Swords className="w-4 h-4" />
+              <span>
+                {startingScene
+                  ? jt('lobbyGeneratingFirstScene')
+                  : jt('lobbyStartFirstSceneBtn')}
+              </span>
+            </button>
+          </div>
         </div>
       </footer>
 

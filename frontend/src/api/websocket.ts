@@ -3,6 +3,8 @@
  * Location: src/api/websocket.ts
  */
 
+import { onValue, ref, type Unsubscribe } from 'firebase/database';
+import { firebaseRtdb } from '../lib/firebase';
 import type {
   TacticalServerEvent,
   InitialSyncPayload,
@@ -35,8 +37,22 @@ export interface WebSocketConfig {
   maxRetries: number;
 }
 
+function shouldUseFirebaseRtdb(customBaseUrl?: string): boolean {
+  if (customBaseUrl || import.meta.env.VITE_WS_BASE_URL) {
+    return false;
+  }
+  if (typeof window === 'undefined' || !window.location?.hostname) {
+    return false;
+  }
+  const host = window.location.hostname;
+  return host !== 'localhost' && host !== '127.0.0.1';
+}
+
 export class TacticalWebSocketService {
   private ws: WebSocket | null = null;
+  private rtdbUnsubscribe: Unsubscribe | null = null;
+  private rtdbRoomCode: string | null = null;
+  private useRtdb: boolean;
   private config: WebSocketConfig;
   private roomCode: string;
   private status: ConnectionStatus = 'DISCONNECTED';
@@ -47,6 +63,7 @@ export class TacticalWebSocketService {
   private isIntentionallyClosed = false;
 
   constructor(customConfig?: Partial<WebSocketConfig>) {
+    this.useRtdb = shouldUseFirebaseRtdb(customConfig?.baseUrl);
     this.config = {
       baseUrl: import.meta.env.VITE_WS_BASE_URL || 'ws://localhost:3001',
       defaultRoomCode: '0000',
@@ -89,7 +106,51 @@ export class TacticalWebSocketService {
     });
   }
 
+  private connectRtdb(roomCode: string): void {
+    if (this.rtdbUnsubscribe && this.rtdbRoomCode === roomCode) {
+      return;
+    }
+    if (this.rtdbUnsubscribe) {
+      this.rtdbUnsubscribe();
+      this.rtdbUnsubscribe = null;
+    }
+    this.rtdbRoomCode = roomCode;
+    this.setStatus('CONNECTING');
+
+    let isFirstSnapshot = true;
+    const roomRef = ref(firebaseRtdb, `rooms/${encodeURIComponent(roomCode)}/latest_event`);
+    this.rtdbUnsubscribe = onValue(
+      roomRef,
+      (snapshot) => {
+        this.setStatus('CONNECTED');
+        const data = snapshot.val();
+        if (isFirstSnapshot) {
+          isFirstSnapshot = false;
+          // Ignora evento antigo persistido antes da conexão (estado inicial já vem via HTTP)
+          return;
+        }
+        if (data && typeof data.type === 'string') {
+          this.dispatchEvent(data.type, data);
+          this.dispatchEvent('*', data);
+        }
+      },
+      (err) => {
+        console.warn('[TacticalRTDB] Listener error:', err);
+        this.setStatus('ERROR');
+      },
+    );
+  }
+
   public connect(roomCode?: string): void {
+    if (roomCode) this.roomCode = roomCode;
+    this.isIntentionallyClosed = false;
+
+    // Em produção (Firebase Hosting / Cloud Run), usa Firebase RTDB em vez de ws://localhost:3001
+    if (this.useRtdb) {
+      this.connectRtdb(this.roomCode);
+      return;
+    }
+
     const isRoomChanging = Boolean(roomCode && roomCode !== this.roomCode);
     const targetUrl = `${this.config.baseUrl}/ws/${encodeURIComponent(roomCode || this.roomCode)}`;
     const isUrlMismatched = Boolean(
@@ -117,9 +178,6 @@ export class TacticalWebSocketService {
         this.ws = null;
       }
     }
-
-    if (roomCode) this.roomCode = roomCode;
-    this.isIntentionallyClosed = false;
 
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
@@ -186,6 +244,11 @@ export class TacticalWebSocketService {
 
   public disconnect(): void {
     this.isIntentionallyClosed = true;
+    if (this.rtdbUnsubscribe) {
+      this.rtdbUnsubscribe();
+      this.rtdbUnsubscribe = null;
+      this.rtdbRoomCode = null;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
